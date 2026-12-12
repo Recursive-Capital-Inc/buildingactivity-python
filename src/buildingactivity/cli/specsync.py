@@ -4,6 +4,9 @@
     python -m buildingactivity.cli.specsync --from openapi.json   (a saved copy)
     python -m buildingactivity.cli.specsync --check               (exit 1 when spec.json is stale)
 
+Exit codes: 0 current or written, 1 stale (--check), 2 the render leaks internal markers,
+3 the source did not answer after its retries (SPEC_SOURCE_UNAVAILABLE, not drift).
+
 The CLI builds its commands from spec.json at run time, so this file is the only thing
 that has to change when the API gains a route or a parameter. The public snapshot is the
 /v1 paths and the schemas they use (cli.main.snapshot), with the recorded response
@@ -14,11 +17,15 @@ import argparse
 import json
 import re
 import sys
+import time
 from importlib import resources
 
 from buildingactivity.cli import main as cli
 
 DEFAULT_SOURCE = cli.DEFAULT_URL + "/openapi.json"
+DEFAULT_TRIES = 5
+RETRY_WAITS = (30, 60, 120, 300)  # five tries over about 8.5 minutes
+RETRY_STATUS = (408, 425, 429)  # plus every 5xx
 TITLE = "BuildingActivity API"
 DESCRIPTION = (
     "US building permits, properties, contractors, zoning decisions, early project signals "
@@ -85,15 +92,53 @@ def bundled_path():
     return resources.files("buildingactivity.cli").joinpath(cli.SPEC_FILE)
 
 
-def load_source(source, timeout=30):
-    if re.match(r"https?://", source):
-        import requests
+class SourceUnavailable(RuntimeError):
+    """The spec source did not answer: a transport or server failure, not staleness.
 
-        r = requests.get(source, timeout=timeout, headers={"Accept": "application/json"})
-        r.raise_for_status()
-        return r.json()
-    with open(source) as fh:
-        return json.load(fh)
+    A scheduled run that cannot reach the API must not look like drift; main() maps this
+    to exit code 3 and a SPEC_SOURCE_UNAVAILABLE line.
+    """
+
+
+def load_source(source, timeout=30, tries=None, waits=None, sleep=None):
+    """The API's /openapi.json, retried with backoff on 429/5xx and transport errors.
+
+    The public endpoint answered 503 at the spec-drift cron hour every day from 2026-12-06;
+    five tries over roughly nine minutes ride out that window. A 4xx other than 408/425/429
+    is a configuration error and is not retried.
+    """
+    tries = tries or DEFAULT_TRIES
+    waits = waits or RETRY_WAITS
+    sleep = sleep or time.sleep
+    if not re.match(r"https?://", source):
+        try:
+            with open(source) as fh:
+                return json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise SourceUnavailable(f"cannot read {source}: {type(exc).__name__}: "
+                                    f"{exc}") from None
+    import requests
+
+    last = ""
+    for attempt in range(1, tries + 1):
+        try:
+            r = requests.get(source, timeout=timeout, headers={"Accept": "application/json"})
+            if r.status_code < 400:
+                return r.json()
+            if r.status_code not in RETRY_STATUS and r.status_code < 500:
+                raise SourceUnavailable(f"{source}: HTTP {r.status_code} (not retried)")
+            last = f"HTTP {r.status_code}"
+        except SourceUnavailable:
+            raise
+        except (requests.RequestException, ValueError) as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        if attempt == tries:
+            break
+        wait = waits[min(attempt - 1, len(waits) - 1)]
+        print(f"spec fetch failed ({last}); retry {attempt + 1}/{tries} in {wait}s",
+              file=sys.stderr)
+        sleep(wait)
+    raise SourceUnavailable(f"{source}: {last} after {tries} tries")
 
 
 def main(argv=None):
@@ -102,8 +147,16 @@ def main(argv=None):
     p.add_argument("--from", dest="source", default=DEFAULT_SOURCE,
                    help=f"URL or file of the API's /openapi.json (default {DEFAULT_SOURCE})")
     p.add_argument("--check", action="store_true", help="compare only; exit 1 when stale")
+    p.add_argument("--tries", type=int, default=DEFAULT_TRIES,
+                   help=f"attempts on 429/5xx or a transport error (default {DEFAULT_TRIES})")
     args = p.parse_args(argv)
-    spec = public_spec(load_source(args.source))
+    try:
+        spec = public_spec(load_source(args.source, tries=args.tries))
+    except SourceUnavailable as exc:
+        print(f"SPEC_SOURCE_UNAVAILABLE: {exc}. This is not spec drift: the API did not "
+              f"answer, so nothing was compared and spec.json was not written.",
+              file=sys.stderr)
+        return 3
     bad = leaks(spec)
     if bad:
         print(f"refused: the spec from {args.source} still matches internal markers {bad}; "

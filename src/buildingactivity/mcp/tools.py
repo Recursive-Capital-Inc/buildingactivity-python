@@ -9,58 +9,76 @@ here reads a database. A tool answer is one JSON object:
 or {"item": {...}} for one-record tools. `records_charged` is the API's
 `X-Records-Request` header for that call. Rows keep a few selected fields; record rows
 (permits, decisions, projects, signals) always carry `source_url`, null only when the
-issuer gave none. Long text is clipped so a default page stays under TOKEN_BUDGET
-(chars / 4). An API error comes back as {"error": {"type", "message", "param"},
-"status", "request_id", "records_charged": 0} with is_error set.
+issuer gave none. Long text is clipped so a page of ten rows stays under TOKEN_BUDGET
+(chars / 4). An API error passes the API's own error body through intact: every field of
+its `error` object (`doc_url`, `details`, a 402 gate's `upgrade_url`/`areas_needed`, ...),
+plus `status`, `request_id`, `records_charged: 0` and, on a 429, `retry_after` and
+`rate_limit_remaining` from the response headers.
+
+Tool input schemas are not written here: each tool declares the /v1 routes it calls and
+`mcp/schemas.py` builds the parameters from the bundled OpenAPI spec, so a parameter the
+API gains appears without a code change (see `drift()`).
 
 This module has no MCP SDK dependency: server.py adapts it to the SDK's transports, and
 tests drive call_tool() directly.
 """
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from urllib.parse import quote
 
+from buildingactivity.mcp import schemas
+from buildingactivity.mcp.schemas import Params
+
 ENV_URL = "BUILDINGACTIVITY_API_URL"
 ENV_KEY = "BUILDINGACTIVITY_API_KEY"
 DEFAULT_URL = "https://api.buildingactivity.com"
-TOKEN_BUDGET = 4000  # per default-size answer, estimated as len(json) / 4
+TOKEN_BUDGET = 4000  # per ten-row page, estimated as len(json) / 4
 TEXT_MAX = 160  # characters kept of a description or title
 DETAIL_TEXT_MAX = 2000  # characters kept of a detail answer's title or description
 FIELD_MAX = 80  # characters kept of any other text field (IDs and URLs are kept whole)
 SIGNAL_ROW_TEXT_MAX = 100  # search_signals descriptions only: 160 chars overflow the budget
-METRIC_ROWS = 36  # rows of one metrics answer
+METRIC_ROWS = 36  # rows of one metrics answer unless the caller passes limit
 TIMEOUT = 30.0
 
-PERMIT_SORTS = ("value_desc", "value_asc", "applied_desc", "applied_asc", "issued_desc",
-                "issued_asc", "updated_desc", "updated_asc", "first_seen_desc",
-                "first_seen_asc", "last_seen_desc")
-PERMIT_STATUSES = ("applied", "in_review", "approved", "issued", "inspection", "finaled",
-                   "expired", "withdrawn", "denied", "on_hold", "closed", "unknown")
-PERMIT_CLASSES = ("all", "admin", "building", "business_license", "code_enforcement",
-                  "electrical", "engineering_row", "environmental_health", "fire",
-                  "legacy_unknown", "mechanical", "other", "planning", "plumbing")
-GEO_LEVELS = ("state", "metro", "county", "jurisdiction", "zip")
+_SPEC = schemas.spec()
+PERMIT_SORTS = schemas.enum(_SPEC, "/v1/permits/search", "sort")
+PERMIT_STATUSES = schemas.enum(_SPEC, "/v1/permits/search", "status")
+# The spec's enum omits unclassified although its own text accepts it ("construction work
+# plus unclassified records") and the API's PERMIT_SEARCH_CATEGORIES has it; the tool adds
+# it so a caller can ask for the permits the classifier could not place.
+PERMIT_CLASSES = (*schemas.enum(_SPEC, "/v1/permits/search", "category"), "unclassified")
+GEO_LEVELS = schemas.enum(_SPEC, "/v1/geo/search", "level")
 METRIC_DIMS = ("month", "tag", "class", "status", "jurisdiction")
+# These four vocabs have no enum in the spec, only a description naming the values; the
+# tool keeps the enum for client-side validation and tests/test_mcp_tools.py checks every
+# value still appears in the spec text (a rename fails there instead of at the API).
 CONTRACTOR_SORTS = ("permits_desc", "value_desc", "last_permit_desc")
-PROJECT_SORTS = ("newest", "value_desc")
-PROJECT_TYPES = ("data_center", "hospital", "stadium_arena", "school", "logistics_industrial",
-                 "mixed_use", "multifamily", "office", "solar_farm", "energy_storage",
-                 "infrastructure", "other")
-# The API's own local signal sources. A national source key (faa_oeaaa, pjm_queue,
-# wy_wogcc_apd, ...) is passed through as is: GET /v1/signals/sources lists every key
-# and the list grows with the store, so no enum (the API's 422 names them too).
-SIGNAL_SOURCES = ("ceqanet", "legistar", "planning_case")
-SIGNAL_KINDS = ("site", "policy", "program", "other")
-KIND_TEXT = ("site: one place; policy: ordinance, moratorium, code/zoning change, "
-             "ballot measure; program: plan over many sites (general plan, CIP); "
-             "other: unplaced (rules only)")
+PROJECT_TYPES = schemas.enum(_SPEC, "/v1/projects", "type")
+SIGNAL_KINDS = schemas.enum(_SPEC, "/v1/signals", "kind")
 CHANGE_TYPES = ("created", "changed")
 CHANGE_FIELDS = ("status", "status_detail", "record_date", "permit_type", "description",
                  "address", "source_url", "value", "contractor", "date_applied", "date_issued",
                  "date_finaled", "date_expires")
+
+# The only parameters a tool deliberately leaves out, with the reason. schemas.check()
+# fails the suite when a route gains a parameter that is neither exposed nor listed here.
+WITHIN = ("feed scope, not a record filter: it picks the calling organization's area feed "
+          "and a keys-file key gets 400; kept out so one tool call has one meaning")
+TALLIES = "the tool returns the compact row, which drops tallies; search_contractors has it"
+# The spec's q text runs past the schema description budget; these are the same rules,
+# compressed (the full text stays in the API docs and the server instructions).
+Q_PERMITS = 'all words appear (whole words); "quoted phrase" = adjacent words'
+Q_SIGNALS = ("every word must appear in title or description, any order; whole words, no "
+             'plurals (center misses centers); "quoted phrase" = adjacent')
+Q_PROJECTS = ("every word must appear as part of a word (ware matches software) in name, "
+              "titles, descriptions, address or location; no quotes")
+KIND_TEXT = ("site: one place; policy: ordinance, moratorium, code/zoning change, ballot "
+             "measure; program: plan over many sites (general plan, CIP); other: unplaced "
+             "(rules only)")
 
 
 # ---- HTTP ------------------------------------------------------------------------------
@@ -71,6 +89,7 @@ class Reply:
     body: object
     records: int | None
     request_id: str | None
+    headers: dict = field(default_factory=dict)
 
 
 class Api:
@@ -118,7 +137,7 @@ class Api:
             body = None
         rec = headers.get("X-Records-Request")
         return Reply(resp.status_code, body, int(rec) if rec and rec.isdigit() else None,
-                     headers.get("X-Request-Id"))
+                     headers.get("X-Request-Id"), dict(headers))
 
 
 def _wire(v):
@@ -130,18 +149,34 @@ def _wire(v):
 
 
 class ToolError(Exception):
-    def __init__(self, type_, message, param=None, status=None, request_id=None):
+    """A tool or API error, carrying the API's own error body fields unchanged."""
+
+    def __init__(self, type_, message, param=None, status=None, request_id=None, *,
+                 error=None, fields=None, headers=None):
         super().__init__(message)
         self.type, self.message, self.param = type_, message, param
         self.status, self.request_id = status, request_id
+        self.error = dict(error or {})   # the API's error object, as sent
+        self.fields = dict(fields or {})  # any sibling top-level fields of the API body
+        self.headers = {str(k).lower(): v for k, v in (headers or {}).items()}
 
     def payload(self):
-        out: dict = {"error": {"type": self.type, "message": self.message,
-                               "param": self.param}}
+        # spread the API's error object so doc_url, details and a 402 gate's upgrade_url
+        # and areas_needed all reach the caller; type/message/param are always present
+        err = {**self.error, "type": self.type, "message": self.message, "param": self.param}
+        out: dict = {"error": err}
+        out.update({k: v for k, v in self.fields.items()
+                    if k not in ("error", "status", "request_id", "records_charged")})
         if self.status is not None:
             out["status"] = self.status
         if self.request_id:
             out["request_id"] = self.request_id
+        if self.status == 429:
+            for key, header in (("retry_after", "retry-after"),
+                                ("rate_limit_remaining", "x-ratelimit-remaining")):
+                v = self.headers.get(header)
+                if v is not None:
+                    out[key] = int(v) if str(v).isdigit() else v
         out["records_charged"] = 0
         return out
 
@@ -154,10 +189,13 @@ def _fetch(api, path, params=None):
     if r.status >= 400 or not isinstance(r.body, dict):
         err = (r.body or {}).get("error") if isinstance(r.body, dict) else None
         if isinstance(err, dict):
+            fields = {k: v for k, v in r.body.items()
+                      if k not in ("error", "request_id") and v is not None}
             raise ToolError(err.get("type") or "server_error", err.get("message") or "",
-                            err.get("param"), r.status, r.request_id)
+                            err.get("param"), r.status, r.request_id,
+                            error=err, fields=fields, headers=r.headers)
         raise ToolError("server_error", f"HTTP {r.status} without a v1 error body",
-                        status=r.status, request_id=r.request_id)
+                        status=r.status, request_id=r.request_id, headers=r.headers)
     return r
 
 
@@ -299,15 +337,16 @@ SIZE_FIELDS = ("units", "sqft", "acres", "mw", "stated_value_usd")
 
 
 def signal_row(s):
-    """An early signal: stage is the signal's status (filed, approved, ...); size is what
-    its text states (units, sqft, acres, MW, dollars), with `large` and its basis."""
+    """An early signal: `stage` is the canonical lifecycle stage (concept, entitlement, ...)
+    and `status` the source's own status text; size is what its text states (units, sqft,
+    acres, MW, dollars), with `large` and its basis."""
     size = {k: s.get(k) for k in SIZE_FIELDS if s.get(k) is not None}
     return _prune({
         "id": s.get("id"), "kind": s.get("kind"), "title": _clip(s.get("title"), 120),
         "category": s.get("category"), "type": s.get("type"),
         "description": _clip(s.get("description"), SIGNAL_ROW_TEXT_MAX), "location": s.get("location"),
         "apns": sorted(set(s.get("apns") or []))[:3],
-        "doc_type": s.get("doc_type"), "stage": s.get("status"),
+        "doc_type": s.get("doc_type"), "stage": s.get("stage"), "status": s.get("status"),
         "filed": s.get("filed_date"), "event_date": s.get("event_date"),
         "agency": s.get("agency"), "jurisdiction": s.get("jurisdiction"),
         "state": s.get("state"), "size": size, "large": s.get("large") or None,
@@ -371,8 +410,15 @@ def _one(r, row, **extra):
 class Tool:
     name: str
     description: str
-    schema: dict
+    params: Params
     run: Callable[[Api, dict], dict] = field(repr=False)
+
+    def schema_for(self, spec=None):
+        return self.params.schema(spec)
+
+    @property
+    def schema(self):
+        return self.schema_for()
 
 
 TOOLS: dict[str, Tool] = {}
@@ -391,13 +437,6 @@ def _i(desc, lo=1, hi=None, default=None):
     return out
 
 
-CURSOR = _s("next_cursor from the previous answer")
-GEO_ID = _s("area: CA, cty_06041, msa_41860, jur_..., ZIP 94920 (find with geo_lookup)")
-GEO_ID_NO_ZIP = _s("area: US, CA, cty_06041, msa_41860 or jur_... (find with geo_lookup)")
-GEO_AREA = _s("area: CA, cty_06041, msa_41860 or jur_... (find with geo_lookup)")
-DATE = "YYYY-MM-DD"
-
-
 def utcnow():
     """The clock for the default metrics window (tests monkeypatch this)."""
     return datetime.now(UTC)
@@ -411,95 +450,83 @@ def _month_window(now=None):
     return f"{y:04d}-{m0 + 1:02d}", f"{now.year:04d}-{now.month:02d}"
 
 
-def tool(name, description, properties, required=()):
-    schema: dict = {"type": "object", "properties": properties,
-                    "additionalProperties": False}
-    if required:
-        schema["required"] = list(required)
-
+def tool(name, description, params):
     def deco(fn):
-        TOOLS[name] = Tool(name, description, schema, fn)
+        TOOLS[name] = Tool(name, description, params, fn)
         return fn
     return deco
+
+
+def _params(name):
+    return TOOLS[name].params
+
+
+def _limit(name, params, default=None):
+    """The caller's limit, else the tool's own default, else the route's spec default."""
+    if params.get("limit") is None:
+        params["limit"] = default if default is not None else _params(name).default("limit")
+    return params
+
 
 
 @tool("resolve_address",
       "Find address IDs (adr_...) for street text, best match first, with permit counts. "
       "Pass an id to search_permits(address_id=...) for the permits there.",
-      {"address": _s("street address, e.g. '100 Congress Ave, Austin, TX 78701'"),
-       "state": _s("two-letter state", pattern="^[A-Za-z]{2}$"),
-       "zip": _s("five-digit ZIP", pattern=r"^\d{5}$"),
-       "limit": _i("candidates", hi=20, default=5)},
-      required=("address",))
+      Params(routes=("/v1/addresses/search",), rename={"q": "address"},
+             required=("address",)))
 def resolve_address(api, a):
-    r = _fetch(api, "/v1/addresses/search", {"q": a["address"], "state": a.get("state"),
-                                              "zip": a.get("zip"), "limit": a.get("limit", 5)})
+    params = _limit("resolve_address", _params("resolve_address").wire(a))
+    r = _fetch(api, "/v1/addresses/search", params)
     return _page(r, [address_row(x) for x in r.body.get("items") or []],
                  resolution=r.body.get("resolution"))
 
 
 @tool("get_property",
       "One property (a location: address or parcel) with permit rollups. Give exactly one "
-      "of: id (prp_ or adr_), address text, apn with county_fips, or lat with lon.",
-      {"id": _s("prp_... or adr_..."), "address": _s("free-text address"),
-       "apn": _s("parcel number, any formatting"),
-       "county_fips": _s("five-digit county FIPS, required with apn", pattern=r"^\d{5}$"),
-       "lat": {"type": "number", "minimum": -90, "maximum": 90},
-       "lon": {"type": "number", "minimum": -180, "maximum": 180},
-       "radius_m": {"type": "number", "minimum": 1, "maximum": 2000,
-                    "description": "with lat/lon, default 250"}})
+      "of: id (prp_ or adr_), address (with optional city/state/zip), apn with "
+      "county_fips, or lat with lon.",
+      Params(routes=("/v1/properties/lookup", "/v1/properties/near"),
+             extra={"id": _s("prp_... or adr_...")},
+             overrides={"limit": {"default": 10, "maximum": 50}}))
 def get_property(api, a):
     ways = [k for k in ("id", "address", "apn", "lat") if a.get(k) is not None]
     if len(ways) != 1:
         raise ToolError("validation_error", "give exactly one of id, address, apn, lat/lon")
+    p = _params("get_property")
     if a.get("id"):
         r = _fetch(api, "/v1/properties/" + _seg(a["id"], "id"))
         return _one(r, property_row(r.body))
     if a.get("lat") is not None:
         if a.get("lon") is None:
             raise ToolError("validation_error", "lon is required with lat", "lon")
-        r = _fetch(api, "/v1/properties/near", {"lat": a["lat"], "lon": a["lon"],
-                                                "radius_m": a.get("radius_m"), "limit": 5})
+        params = _limit("get_property", p.wire(a, route="/v1/properties/near"))
+        r = _fetch(api, "/v1/properties/near", params)
         return _page(r, [property_row(x) for x in r.body.get("items") or []],
                      resolution=r.body.get("resolution"))
-    params = ({"address": a["address"]} if a.get("address")
-              else {"apn": a["apn"], "county_fips": a.get("county_fips"), "limit": 5})
+    params = _limit("get_property", p.wire(a, route="/v1/properties/lookup"))
     r = _fetch(api, "/v1/properties/lookup", params)
     return _page(r, [property_row(x) for x in r.body.get("items") or []],
                  resolution=r.body.get("resolution"), match=r.body.get("match_quality"))
 
 
 @tool("search_permits",
-      "construction only unless category ['all']. Dates: issued, else applied, else record.",
-      {"address_id": _s("adr_..."),
-       "property_id": _s("prp_..."), "geo_id": _s("CA, cty_06041, msa_41860, jur_..., "
-                                                    "94920; geo_lookup"),
-       "q": _s('all words appear (whole words); "quoted phrase" = adjacent words'),
-       "tags": {"type": "array", "items": {"type": "string"},
-                "description": "solar; -tag excludes"},
-       "status": {"type": "array", "items": {"enum": list(PERMIT_STATUSES)}},
-       "category": {"type": "array", "items": {"enum": list(PERMIT_CLASSES)},
-                    "description": "all = every class"},
-       "contractor": _s("name"), "contractor_id": _s("ctr_..."),
-       "date_from": _s(DATE), "date_to": {"type": "string"},
-       "issued_from": _s(DATE), "issued_to": {"type": "string"},
-       "applied_from": _s(DATE), "applied_to": {"type": "string"},
-       "min_value": {"type": "number", "minimum": 0, "description": "USD"},
-       "sort": {"type": "string", "enum": list(PERMIT_SORTS)},
-       "limit": _i("rows", hi=50, default=10),
-       "cursor": _s("next_cursor"),
-       "include_count": {"type": "boolean"}})
+      "Permits by area, tags, class, contractor, licence, dates, size. Construction "
+      "classes only unless category ['all']. Dates: issued, else applied, else record. "
+      "Sort: issued_desc (API: value_desc).",
+      Params(routes=("/v1/permits/search",), exclude={
+          "within": WITHIN,
+          "owner": "personal names are not offered on self-serve plans (permit-intel U4)",
+          "applicant": "personal names are not offered on self-serve plans (permit-intel U4)"},
+             overrides={"category": {"items": {"type": "string",
+                                               "enum": list(PERMIT_CLASSES)}},
+                        "q": {"description": Q_PERMITS}}))
 def search_permits(api, a):
     cat = a.get("category")
     if cat and len(cat) > 1 and "all" in cat:
         raise ToolError("validation_error", "category 'all' cannot be combined with other "
                         "classes; pass ['all'] alone or list classes", "category")
-    params = {k: a.get(k) for k in ("address_id", "property_id", "geo_id", "q", "tags",
-                                    "status", "category", "contractor", "contractor_id", "date_from",
-                                    "date_to", "issued_from", "issued_to", "applied_from",
-                                    "applied_to", "min_value", "cursor", "include_count")}
-    params["sort"] = a.get("sort", "issued_desc")
-    params["limit"] = a.get("limit", 10)
+    params = _limit("search_permits", _params("search_permits").wire(a))
+    params.setdefault("sort", "issued_desc")
     r = _fetch(api, "/v1/permits/search", params)
     count = r.body.get("total_count")
     if a.get("include_count"):
@@ -521,7 +548,7 @@ def search_permits(api, a):
 @tool("get_permit",
       "One permit by ID (pmt_...), with its source_url. Owner and applicant names appear "
       "only on plans that include personal names (the API returns them null otherwise).",
-      {"id": _s("pmt_...")}, required=("id",))
+      Params(extra={"id": _s("pmt_...")}, required=("id",)))
 def get_permit(api, a):
     r = _fetch(api, "/v1/permits/" + _seg(a["id"], "id"))
     p = r.body
@@ -545,12 +572,11 @@ def get_permit(api, a):
 
 @tool("permit_history",
       "Status and field changes of one permit since the change feed began (2026-10-12).",
-      {"id": _s("pmt_..."), "since": _s(f"{DATE} or ISO time"),
-       "limit": _i("events", hi=100, default=20)},
-      required=("id",))
+      Params(routes=("/v1/permits/{permit_id}/history",), extra={"id": _s("pmt_...")},
+             required=("id",)))
 def permit_history(api, a):
-    r = _fetch(api, f"/v1/permits/{_seg(a['id'], 'id')}/history",
-               {"since": a.get("since"), "limit": a.get("limit", 20)})
+    params = _limit("permit_history", _params("permit_history").wire(a))
+    r = _fetch(api, f"/v1/permits/{_seg(a['id'], 'id')}/history", params)
     rows = [_prune({"type": e.get("type"), "at": e.get("observed_at"), "field": e.get("field"),
                     "old": _clip(e.get("old"), 80), "new": _clip(e.get("new"), 80)}, keep=())
             for e in r.body.get("items") or []]
@@ -559,36 +585,41 @@ def permit_history(api, a):
                  history_start=meta.get("history_start"))
 
 
+CONTRACTORS_GEO = ("a state (CA or 06), county (cty_06041), metro (msa_41860) or "
+                   "jurisdiction (jur_...), as geo_lookup returns; the whole US and "
+                   "postal codes are rejected (422).")
+
+
 @tool("search_contractors",
-      "Find contractors by area, name, trade tags or activity window. Or give license "
-      "(with optional state, nothing else) to look one license up.",
-      {"geo_id": GEO_ID_NO_ZIP, "name": _s("name words, 3+ characters"),
-       "license": _s("license number (exact)"),
-       "state": _s("two-letter state", pattern="^[A-Za-z]{2}$"),
-       "tags": {"type": "array", "items": {"type": "string"},
-                "description": "permit tags of their work, e.g. solar"},
-       "permit_from": _s(DATE), "permit_to": _s(DATE),
-       "sort": {"type": "string", "enum": list(CONTRACTOR_SORTS), "default": "permits_desc"},
-       "limit": _i("rows", hi=50, default=10), "cursor": CURSOR})
+      "Contractors by area, derived trade (classification), licence status, name, permit "
+      "tags or activity window; give licence (with optional state) to look one up.",
+      Params(routes=("/v1/contractors/lookup", "/v1/contractors/search"),
+             # The spec's description for this route advertises US, which resolve_geo
+             # rejects on /v1/contractors/search ("no state 'US'"); the tool says what the
+             # route accepts (MCP-14).
+             overrides={"geo_id": {"description": CONTRACTORS_GEO},
+                        "sort": {"enum": list(CONTRACTOR_SORTS)}}))
 def search_contractors(api, a):
+    p = _params("search_contractors")
     if a.get("license"):
         extra = sorted(set(a) - {"license", "state"})
         if extra:
             raise ToolError("validation_error", f"license looks one license up and takes only "
                             f"state; drop {', '.join(extra)} or search without license",
                             extra[0])
-        r = _fetch(api, "/v1/contractors/lookup", {"license": a["license"],
-                                                   "state": a.get("state")})
+        if isinstance(a.get("state"), list) and len(a["state"]) != 1:
+            raise ToolError("validation_error", "license lookup takes one state", "state")
+        r = _fetch(api, "/v1/contractors/lookup", p.wire(a, route="/v1/contractors/lookup"))
     else:
-        params = {k: a.get(k) for k in ("geo_id", "name", "state", "tags", "permit_from",
-                                        "permit_to", "cursor")}
-        params.update(sort=a.get("sort", "permits_desc"), limit=a.get("limit", 10))
+        params = _limit("search_contractors", p.wire(a, route="/v1/contractors/search"))
+        params.setdefault("sort", "permits_desc")
         r = _fetch(api, "/v1/contractors/search", params)
     return _page(r, [contractor_row(x) for x in r.body.get("items") or []])
 
 
 @tool("get_contractor", "One contractor by ID (ctr_...): license, health, activity.",
-      {"id": _s("ctr_...")}, required=("id",))
+      Params(routes=("/v1/contractors/{contractor_id}",), exclude={"include_tallies": TALLIES},
+             extra={"id": _s("ctr_...")}, required=("id",)))
 def get_contractor(api, a):
     r = _fetch(api, "/v1/contractors/" + _seg(a["id"], "id"))
     c = r.body
@@ -605,62 +636,59 @@ def get_contractor(api, a):
 
 @tool("geo_lookup",
       "Find area IDs (state, metro, county, jurisdiction, ZIP) by name for geo_id filters.",
-      {"q": _s("place name, e.g. 'Austin' or 'Maricopa'"),
-       "level": {"type": "string", "enum": list(GEO_LEVELS)},
-       "state": _s("two-letter state", pattern="^[A-Za-z]{2}$"),
-       "limit": _i("rows", hi=20, default=5)},
-      required=("q",))
+      Params(routes=("/v1/geo/search",), required=("q",)))
 def geo_lookup(api, a):
-    r = _fetch(api, "/v1/geo/search", {"q": a["q"], "level": a.get("level"),
-                                       "state": a.get("state"), "limit": a.get("limit", 5)})
+    params = _limit("geo_lookup", _params("geo_lookup").wire(a))
+    r = _fetch(api, "/v1/geo/search", params)
     return _page(r, [geo_row(x) for x in r.body.get("data") or []])
 
 
 @tool("metrics",
-      "Permit counts and values by month, tag, class, status or jurisdiction; months: "
-      "applied, else issued, else record. Latest 36 months without from/to. A null "
-      "group key is the unattributed bucket.",
-      {"geo_id": GEO_ID_NO_ZIP, "from": _s("YYYY-MM"), "to": _s("YYYY-MM"),
-       "group_by": {"type": "string", "enum": list(METRIC_DIMS), "default": "month",
-                    "description": "issued can exceed permits; search_permits uses another "
-                                   "date basis"},
-       "tag": _s("one work tag"), "class": _s("permit class, e.g. building")},
-      required=("geo_id",))
+      "Permit counts and values by month, tag, class, status or jurisdiction (one or two, "
+      "comma-separated); months: applied, else issued, else record. Latest 36 months "
+      "without from/to.",
+      Params(routes=("/v1/metrics",),
+             overrides={"limit": {"default": METRIC_ROWS, "maximum": 10000,
+                                  "description": "at most this many rows; the API allows "
+                                                 "10000 (default 36)"}},
+             required=("geo_id",)))
 def metrics(api, a):
-    window = {}
-    if a.get("group_by", "month") == "month" and a.get("from") is None and a.get("to") is None:
+    dims = [d.strip() for d in str(a.get("group_by") or "month").split(",") if d.strip()]
+    bad = [d for d in dims if d not in METRIC_DIMS]
+    if not dims or len(dims) > 2 or bad:
+        raise ToolError("validation_error", f"group_by takes one or two of "
+                        f"{', '.join(METRIC_DIMS)}", "group_by")
+    params = _params("metrics").wire(a)
+    params["group_by"] = ",".join(dims)
+    limit = params.setdefault("limit", METRIC_ROWS)
+    if "month" in dims and a.get("from") is None and a.get("to") is None:
         # the API returns months ascending, so no window means the 36 oldest; ask for the
         # latest 36 instead
-        window = dict(zip(("from", "to"), _month_window()))
-    r = _fetch(api, "/v1/metrics", {"geo_id": a["geo_id"], "from": a.get("from"),
-                                    "to": a.get("to"), "group_by": a.get("group_by", "month"),
-                                    "tag": a.get("tag"), "class": a.get("class"),
-                                    "limit": METRIC_ROWS, **window})
-    keep = ("month", "tag", "class", "status", "jurisdiction", "permits", "permits_with_value", "value_sum", "issued", "finaled", "value_p50",
-            "approval_days_p50")
-    # keep the group_by dimension key on every row (null means the unattributed
+        for k, v in zip(("from", "to"), _month_window()):
+            params.setdefault(k, v)
+    r = _fetch(api, "/v1/metrics", params)
+    keep = (*dims, "permits", "permits_with_value", "value_sum", "issued", "finaled",
+            "value_p50", "approval_days_p50")
+    # keep the group_by dimension keys on every row (null means the unattributed
     # bucket); other dimension fields stay pruned
-    dims = (a.get("group_by", "month"),)
     rows = [_prune({k: x.get(k) for k in keep}, keep=dims)
             for x in r.body.get("data") or []]
     meta = r.body.get("meta") or {}
-    shown = rows[:METRIC_ROWS]
+    shown = rows[:limit]
     available = meta.get("rows_available")
     if isinstance(available, int) and available > len(shown):
         not_shown = available - len(shown)
     else:
-        not_shown = len(rows) - METRIC_ROWS if len(rows) > METRIC_ROWS else None
+        not_shown = len(rows) - limit if len(rows) > limit else None
     return _page(r, shown, geo=r.body.get("geo"), rows_not_shown=not_shown,
                  truncated=meta.get("truncated") or None)
 
 
 @tool("coverage",
       "How complete our data is for an area: permits held and field fill rates (tiers).",
-      {"geo_id": GEO_ID_NO_ZIP, "from": _s("YYYY-MM"), "to": _s("YYYY-MM")},
-      required=("geo_id",))
+      Params(routes=("/v1/meta/coverage",), required=("geo_id",)))
 def coverage(api, a):
-    r = _fetch(api, "/v1/meta/coverage", {"geo_id": a["geo_id"], "from": a.get("from"),
-                                          "to": a.get("to")})
+    r = _fetch(api, "/v1/meta/coverage", _params("coverage").wire(a))
     rows = [_prune({k: x.get(k) for k in ("field", "fill_pct", "tier", "available")}, keep=())
             for x in r.body.get("items") or []]
     return _page(r, rows, permits_total=r.body.get("permits_total"),
@@ -668,25 +696,14 @@ def coverage(api, a):
 
 
 @tool("search_projects",
-      "Big construction projects (permits plus early signals such as CEQA filings), newest "
-      "first, with kind, type, stage and source_url.",
-      {"geo_id": GEO_AREA,
-       "q": _s("every word must appear as part of a word in name, titles, descriptions, "
-               "address or location (ware matches software); no quotes"),
-       "type": {"type": "array", "items": {"type": "string", "enum": list(PROJECT_TYPES)},
-                "description": "project type from text rules (beta)"},
-       "kind": {"type": "array", "items": {"type": "string", "enum": list(SIGNAL_KINDS)},
-                "description": KIND_TEXT},
-       "min_value": {"type": "number", "minimum": 0, "description": "USD"},
-       "stage": {"type": "array", "items": {"type": "string"},
-                 "description": "e.g. in_review, approved, permit_issued"},
-       "date_from": _s(DATE), "date_to": _s(DATE),
-       "sort": {"type": "string", "enum": list(PROJECT_SORTS), "default": "newest"},
-       "limit": _i("rows", hi=50, default=10), "cursor": CURSOR})
+      "Big construction projects (permits plus early signals such as CEQA filings): kind, "
+      "type, stage, parties, value and movement. Newest first, with source_url.",
+      Params(routes=("/v1/projects",),
+             overrides={"q": {"description": Q_PROJECTS},
+                        "kind": {"description": KIND_TEXT}}))
 def search_projects(api, a):
-    params = {k: a.get(k) for k in ("geo_id", "q", "type", "kind", "min_value", "stage",
-                                    "date_from", "date_to", "cursor")}
-    params.update(sort=a.get("sort", "newest"), limit=a.get("limit", 10))
+    params = _limit("search_projects", _params("search_projects").wire(a))
+    params.setdefault("sort", "newest")
     r = _fetch(api, "/v1/projects", params)
     return _page(r, [project_row(x) for x in r.body.get("items") or []])
 
@@ -698,16 +715,18 @@ BATCH_ITEMS = 3  # items kept per project when get_project gets ids
 @tool("get_project",
       "One or more big projects (prj_...) with stage and newest items with source_url. Give "
       "id, or ids for up to 10 in one call (3 items each unless items is set).",
-      {"id": _s("prj_..."), "items": _i("items to return, default 10 with id, 3 each with "
-                                        "ids", hi=50),
-       "ids": {"type": "array", "items": {"type": "string"}, "maxItems": 10,
-               "description": "up to 10 prj_... IDs; use instead of id"}})
+      Params(routes=("/v1/projects/batch",), rename={"id": "ids"},
+             extra={"id": _s("prj_..."),
+                    "items": _i("items to return, default 10 with id, 3 each with ids", hi=50)},
+             overrides={"ids": {"maxItems": 10,
+                                "description": "up to 10 prj_... IDs; use instead of id"}}))
 def get_project(api, a):
     if bool(a.get("id")) == bool(a.get("ids")):
         raise ToolError("validation_error", "give exactly one of id or ids")
     ids = a.get("ids")
     if ids:
-        r = _fetch(api, "/v1/projects/batch", {"id": ids})
+        r = _fetch(api, "/v1/projects/batch",
+                   _params("get_project").wire(a, route="/v1/projects/batch"))
         n = a.get("items", BATCH_ITEMS)
         rows = []
         for p in r.body.get("items") or []:
@@ -727,48 +746,54 @@ def _project_detail(p, n):
 
 
 @tool("search_decisions",
-      "Zoning, land-use and CEQA decisions (rezoning, variance, subdivision, ...), with "
-      "source_url.",
-      {"geo_id": GEO_ID, "q": _s("words in title or description"),
-       "category": {"type": "array", "items": {"type": "string"},
-                    "description": "e.g. rezoning, variance, environmental_review"},
-       "decision_from": _s(DATE), "decision_to": _s(DATE),
-       "land_use": {"type": "boolean", "description": "true: land-use decisions only"},
-       "limit": _i("rows", hi=50, default=10), "cursor": CURSOR})
+      "Zoning, land-use and CEQA decisions (rezoning, variance, subdivision, ...) with "
+      "source_url; get_decision re-fetches one by ID.",
+      Params(routes=("/v1/decisions/search",)))
 def search_decisions(api, a):
-    params = {k: a.get(k) for k in ("geo_id", "q", "category", "decision_from",
-                                    "decision_to", "land_use", "cursor")}
-    params["limit"] = a.get("limit", 10)
+    params = _limit("search_decisions", _params("search_decisions").wire(a))
     r = _fetch(api, "/v1/decisions/search", params)
     return _page(r, [decision_row(x) for x in r.body.get("items") or []],
                  total_count=r.body.get("total_count"))
 
 
+@tool("get_decision",
+      "One or more decisions (dec_...) with full text and source_url. Give id, or ids for "
+      "up to 50 in one call.",
+      Params(routes=("/v1/decisions",), rename={"id": "ids"},
+             extra={"id": _s("dec_...")},
+             overrides={"ids": {"maxItems": 50,
+                                "description": "up to 50 dec_... IDs; use instead of id"}}))
+def get_decision(api, a):
+    if bool(a.get("id")) == bool(a.get("ids")):
+        raise ToolError("validation_error", "give exactly one of id or ids")
+    if a.get("ids"):
+        r = _fetch(api, "/v1/decisions", _params("get_decision").wire(a, route="/v1/decisions"))
+        return _batch(r, [_decision_detail(d) for d in r.body.get("items") or []])
+    r = _fetch(api, "/v1/decisions/" + _seg(a["id"], "id"))
+    return _one(r, _decision_detail(r.body))
+
+
+def _decision_detail(d):
+    row = decision_row(d)
+    if d.get("description"):
+        row["description"] = _clip(d.get("description"), DETAIL_TEXT_MAX)
+    row.update(_prune({"land_use": d.get("land_use"), "filed": d.get("filed_date"),
+                       "scale": d.get("scale")}, keep=()))
+    return row
+
+
 @tool("search_signals",
-      "Early signals, newest first: CEQA, council, planning; national (grid, FAA, "
-      "stormwater, drilling) via source/category/large_only. Kind, stage, size, location, "
-      "APNs, description, source_url.",
-      {"geo_id": GEO_AREA,
-       "q": _s('every word must appear in title or description, any order; whole words, '
-               'no plurals (center misses centers); "quoted phrase" = adjacent'),
-       "category": {"type": "array", "items": {"type": "string"},
-                    "description": "e.g. ceqa_nod, ceqa_eir, rezoning, site_plan"},
-       "source": {"type": "array", "items": {"type": "string"},
-                  "description": ", ".join(SIGNAL_SOURCES) + " or a key (wy_wogcc_apd)"},
-       "type": {"type": "array", "items": {"type": "string", "enum": list(PROJECT_TYPES)},
-                "description": "project type of the signal, text rules (beta)"},
-       "kind": {"type": "array", "items": {"type": "string", "enum": list(SIGNAL_KINDS)},
-                "description": KIND_TEXT},
-       "date_from": _s("filed on or after, " + DATE), "date_to": _s(DATE),
-       "large_only": {"type": "boolean", "description": "only large projects"},
-       "min_value": {"type": "number", "minimum": 0, "description": "stated USD"},
-       "project_id": _s("prj_..."),
-       "limit": _i("rows", hi=50, default=10), "cursor": CURSOR})
+      "Early signals, newest first: CEQA, council, planning, national. Kind, stage, status, "
+      "size, location, APNs, description, source_url. Default delivery hides agenda noise; "
+      "include=all shows every signal.",
+      # the signal type vocabulary is the project type list the spec names in prose
+      Params(routes=("/v1/signals",),
+             overrides={"type": {"items": {"type": "string",
+                                           "enum": list(PROJECT_TYPES)}},
+                        "q": {"description": Q_SIGNALS},
+                        "kind": {"description": KIND_TEXT}}))
 def search_signals(api, a):
-    params = {k: a.get(k) for k in ("geo_id", "q", "category", "source", "type", "kind",
-                                    "date_from", "date_to", "large_only", "min_value",
-                                    "project_id", "cursor")}
-    params["limit"] = a.get("limit", 10)
+    params = _limit("search_signals", _params("search_signals").wire(a))
     r = _fetch(api, "/v1/signals", params)
     return _page(r, [signal_row(x) for x in r.body.get("items") or []])
 
@@ -776,14 +801,16 @@ def search_signals(api, a):
 @tool("get_signal",
       "One or more early signals (sig_...) with full size fields, location, APNs and text. "
       "Give id, or ids for up to 20 in one call. Each signal is one record, once a month.",
-      {"id": _s("sig_..."),
-       "ids": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
-               "description": "up to 20 sig_... IDs; use instead of id"}})
+      Params(routes=("/v1/signals/batch",), rename={"id": "ids"},
+             extra={"id": _s("sig_...")},
+             overrides={"ids": {"maxItems": 20,
+                                "description": "up to 20 sig_... IDs; use instead of id"}}))
 def get_signal(api, a):
     if bool(a.get("id")) == bool(a.get("ids")):
         raise ToolError("validation_error", "give exactly one of id or ids")
     if a.get("ids"):
-        r = _fetch(api, "/v1/signals/batch", {"id": a["ids"]})
+        r = _fetch(api, "/v1/signals/batch",
+                   _params("get_signal").wire(a, route="/v1/signals/batch"))
         return _batch(r, [_signal_detail(s) for s in r.body.get("items") or []])
     r = _fetch(api, "/v1/signals/" + _seg(a["id"], "id"))
     return _one(r, _signal_detail(r.body))
@@ -805,27 +832,30 @@ def _signal_detail(s):
 
 
 @tool("recent_changes",
-      "New and changed permits, oldest first. Filter by area and tags, or webhook_id to "
-      "reuse a saved filter. Changed events carry permit_id, field, old and new only; "
-      "get_permit gives the rest.",
-      {"webhook_id": _s("whk_...: use this saved filter"), "geo_id": GEO_ID,
-       "tags": {"type": "array", "items": {"type": "string"}, "description": "-tag excludes"},
-       "types": {"type": "array", "items": {"type": "string", "enum": list(CHANGE_TYPES)}},
-       "fields": {"type": "array", "items": {"type": "string", "enum": list(CHANGE_FIELDS)}},
-       "since": _s(f"{DATE}, ISO time or seq"), "cursor": CURSOR,
-       "include_backfill": {"type": "boolean", "description": "add older newly loaded records"},
-       "limit": _i("events", hi=100, default=10)})
+      "New and changed permits, oldest first. Filter by area, tags, events, fields, "
+      "contractor, or webhook_id for a saved filter. Changed events carry permit_id, field, "
+      "old and new; get_permit has the rest.",
+      Params(routes=("/v1/changes",), exclude={"within": WITHIN},
+             overrides={"types": {"items": {"type": "string", "enum": list(CHANGE_TYPES)}},
+                        "fields": {"items": {"type": "string", "enum": list(CHANGE_FIELDS)}}},
+             extra={"webhook_id": _s("whk_...: use this saved filter")}))
 def recent_changes(api, a):
-    filt = {k: a.get(k) for k in ("geo_id", "tags", "types", "fields", "include_backfill")}
+    p = _params("recent_changes")
+    params = p.wire(a)
+    since, cursor = params.pop("since", None), params.pop("cursor", None)
+    limit = params.pop("limit", None) or p.default("limit")
     if a.get("webhook_id"):
         hook = _fetch(api, "/v1/webhooks/" + _seg(a["webhook_id"], "webhook_id")).body
         saved = hook.get("filter") or {}
-        filt = {k: v if v is not None else saved.get(k) for k, v in filt.items()}
-        if "backfill" in saved and a.get("include_backfill") is None:
-            filt["backfill"] = saved["backfill"]
-    params = {**filt, "since": a.get("since"), "cursor": a.get("cursor"),
-              "limit": a.get("limit", 10)}
-    r = _fetch(api, "/v1/changes", params)
+        # every saved key the route declares survives (contractor_id and backfill included);
+        # an explicit argument wins
+        filt = {k: v for k, v in saved.items()
+                if v is not None and p.takes("/v1/changes", k)}
+        filt.update(params)
+    else:
+        filt = params
+    r = _fetch(api, "/v1/changes", {**filt, "since": since, "cursor": cursor,
+                                    "limit": limit})
     meta = r.body.get("meta") or {}
     return _page(r, [change_row(x) for x in r.body.get("items") or []],
                  has_more=r.body.get("has_more"),
@@ -834,7 +864,7 @@ def recent_changes(api, a):
 
 @tool("list_tags",
       "Permit work tags (solar, roofing, adu, ...) for the tags filters, with permit counts "
-      "and reliable/beta status.", {})
+      "and reliable/beta status.", Params())
 def list_tags(api, a):
     r = _fetch(api, "/v1/lists/tags")
     rows = [_prune({"id": x.get("id"), "description": _clip(x.get("description"), 70),
@@ -843,7 +873,7 @@ def list_tags(api, a):
     return _page(r, rows)
 
 
-@tool("my_usage", "Your plan, records used and remaining this UTC calendar month, and the reset date. Free.", {})
+@tool("my_usage", "Your plan, records used and remaining this UTC calendar month, and the reset date. Free.", Params())
 def my_usage(api, a):
     r = _fetch(api, "/v1/usage")
     u = r.body
@@ -867,6 +897,11 @@ _TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool
 
 def _check_value(name, spec, v):
     t = spec.get("type")
+    if t == "array" and isinstance(v, str):
+        # the API takes a repeated or comma-separated parameter; one scalar is the
+        # one-element form, and the tools have always accepted it (address_id=adr_...)
+        _check_value(name, spec.get("items", {}), v)
+        return
     ok = isinstance(v, _TYPES.get(t, object)) and not (t in ("integer", "number")
                                                          and isinstance(v, bool))
     if not ok:
@@ -877,9 +912,26 @@ def _check_value(name, spec, v):
     if t in ("integer", "number"):
         if "minimum" in spec and v < spec["minimum"]:
             raise ToolError("validation_error", f"{name} must be >= {spec['minimum']}", name)
+        if "exclusiveMinimum" in spec and v <= spec["exclusiveMinimum"]:
+            raise ToolError("validation_error", f"{name} must be > "
+                            f"{spec['exclusiveMinimum']}", name)
         if "maximum" in spec and v > spec["maximum"]:
             raise ToolError("validation_error", f"{name} must be <= {spec['maximum']}", name)
+    if t == "string":
+        if "maxLength" in spec and len(v) > spec["maxLength"]:
+            raise ToolError("validation_error", f"{name} must be at most "
+                            f"{spec['maxLength']} characters", name)
+        if "minLength" in spec and len(v) < spec["minLength"]:
+            raise ToolError("validation_error", f"{name} must be at least "
+                            f"{spec['minLength']} characters", name)
+        if "pattern" in spec and not re.fullmatch(spec["pattern"], v):
+            raise ToolError("validation_error", f"{name} must match {spec['pattern']}", name)
     if t == "array":
+        if isinstance(v, str):
+            # the API takes a repeated or comma-separated parameter; one scalar is the
+            # one-element form, and the tools have always accepted it (address_id=adr_...)
+            _check_value(name, spec.get("items", {}), v)
+            return
         if "maxItems" in spec and len(v) > spec["maxItems"]:
             raise ToolError("validation_error", f"{name} must have at most "
                             f"{spec['maxItems']} items", name)
@@ -923,6 +975,16 @@ def estimate_tokens(text):
     return len(text) // 4
 
 
-def list_tools():
-    return [{"name": t.name, "description": t.description, "inputSchema": t.schema}
+def drift(spec=None):
+    """Every disagreement between the tool schemas and the bundled spec, as strings.
+
+    Empty means the tools expose every route query parameter except the documented
+    EXCLUDE ones, and every schema property is a parameter of a declared route.
+    """
+    return schemas.check(spec or schemas.spec(), TOOLS.values())
+
+
+def list_tools(spec=None):
+    """The MCP tools/list answer; `spec` lets a test render a modified spec."""
+    return [{"name": t.name, "description": t.description, "inputSchema": t.schema_for(spec)}
             for t in TOOLS.values()]

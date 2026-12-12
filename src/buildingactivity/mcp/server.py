@@ -46,6 +46,8 @@ INSTRUCTIONS = (
     " search_permits include_count adds total_count {value, relation}: eq is exact, gte means"
     " at least 10,000, unknown (value null) means counting ran out of time; retry once or"
     " narrow the filters."
+    " A decision by ID: get_decision. Every signal, agenda noise included, is"
+    " search_signals include=all."
 )
 ENV_ALLOWED_HOSTS = "BUILDINGACTIVITY_MCP_ALLOWED_HOSTS"
 # Set only by RequireKey (any copy a client sends is dropped): how the key arrived.

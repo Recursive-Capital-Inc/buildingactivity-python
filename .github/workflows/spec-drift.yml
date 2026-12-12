@@ -1,7 +1,13 @@
 name: Spec drift
-# Keeps the generated CLI current: renders the live API's /openapi.json with specsync and
-# opens a PR when spec.json differs. Runs once the repo variable SPEC_URL is set
-# (https://api.buildingactivity.com/openapi.json when the API is public).
+# Keeps the generated CLI and the MCP tool schemas current: renders the live API's
+# /openapi.json with specsync, then runs the suite (which fails when a tool schema and the
+# spec disagree) and opens a PR when spec.json differs. Runs once the repo variable SPEC_URL
+# is set (https://api.buildingactivity.com/openapi.json when the API is public).
+#
+# The fetch retries 5 times over ~9 minutes: the public endpoint answered 503 at this cron
+# hour every day from 2026-12-06. exit 3 / SPEC_SOURCE_UNAVAILABLE means the API did not
+# answer after those retries and is NOT drift; it fails the run with that label and opens
+# no PR, so an outage is never reported as a schema change.
 on:
   schedule:
     - cron: "17 13 * * *"
@@ -9,17 +15,22 @@ on:
 permissions:
   contents: write
   pull-requests: write
+concurrency:
+  group: spec-drift
+  cancel-in-progress: false
 jobs:
   sync:
     if: vars.SPEC_URL != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ".[mcp,dev]"
-      - run: python -m buildingactivity.cli.specsync --from "${{ vars.SPEC_URL }}"
+      - name: Render the API spec (5 tries over ~9 min; exit 3 = API unreachable, not drift)
+        run: python -m buildingactivity.cli.specsync --from "${{ vars.SPEC_URL }}"
       - run: pytest -q
       - uses: peter-evans/create-pull-request@v7
         with:

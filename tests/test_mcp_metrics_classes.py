@@ -86,7 +86,7 @@ def test_descriptions_name_date_basis_and_scope():
     tools = {t["name"]: t for t in T.list_tools()}
     m, s = tools["metrics"]["description"], tools["search_permits"]["description"]
     assert "applied" in m and "36" in m and len(m) <= 200
-    assert "construction" in s and "all" in s and len(s) <= 200
+    assert "construction" in s.lower() and "all" in s and len(s) <= 200
 
 
 def test_search_permits_schema_hints():
@@ -95,7 +95,8 @@ def test_search_permits_schema_hints():
     assert "cty_" in props["geo_id"]["description"] and "CA" in props["geo_id"]["description"]
     assert "YYYY-MM-DD" in props["issued_from"]["description"]
     assert "YYYY-MM-DD" in props["applied_from"]["description"]
-    assert "all" in props["category"]["description"]
+    # `all` and `unclassified` are in the enum, not necessarily in the clipped text
+    assert {"all", "unclassified"} <= set(props["category"]["items"]["enum"])
 
 
 def test_search_permits_all_with_other_class_is_rejected_before_any_call():
