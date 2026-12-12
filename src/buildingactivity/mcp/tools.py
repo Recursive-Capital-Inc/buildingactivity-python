@@ -513,7 +513,10 @@ def get_property(api, a):
       "Permits by area, tags, class, contractor, licence, dates, size. Construction "
       "classes only unless category ['all']. Dates: issued, else applied, else record. "
       "Sort: issued_desc (API: value_desc).",
-      Params(routes=("/v1/permits/search",), exclude={"within": WITHIN},
+      Params(routes=("/v1/permits/search",), exclude={
+          "within": WITHIN,
+          "owner": "personal names are not offered on self-serve plans (permit-intel U4)",
+          "applicant": "personal names are not offered on self-serve plans (permit-intel U4)"},
              overrides={"category": {"items": {"type": "string",
                                                "enum": list(PERMIT_CLASSES)}},
                         "q": {"description": Q_PERMITS}}))

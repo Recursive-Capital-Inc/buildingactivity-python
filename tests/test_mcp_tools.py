@@ -198,7 +198,7 @@ def test_limits_are_the_routes_own():
         route = _param(path, "limit")["schema"]
         p = T.TOOLS[name].schema["properties"]["limit"]
         assert p["maximum"] == route["maximum"], name
-        assert p["default"] == route.get("default"), name
+        assert p["default"] == min(route.get("default", 10), 10), name  # metered rows
     assert T.TOOLS["search_permits"].schema["properties"]["limit"]["maximum"] == 200
     assert T.TOOLS["recent_changes"].schema["properties"]["limit"]["maximum"] == 500
     assert T.TOOLS["permit_history"].schema["properties"]["limit"]["maximum"] == 1000
@@ -236,7 +236,7 @@ def test_the_audit_filters_are_exposed():
                            "finaled_to", "permit_from", "permit_to", "updated_from",
                            "updated_to", "first_seen_from", "first_seen_to",
                            "min_approval_days", "min_construction_days", "bbox", "lat",
-                           "lon", "radius_km", "owner", "applicant", "state"},
+                           "lon", "radius_km", "state"},
         "search_signals": {"include", "event_type", "stage", "stage_from", "state"},
         "search_decisions": {"source", "subcategory", "has_address", "project_id",
                              "include_count"},
@@ -252,8 +252,10 @@ def test_the_audit_filters_are_exposed():
 
 
 def test_the_excluded_parameters_are_few_and_documented():
+    gated = {"owner", "applicant"}  # personal names: not on self-serve plans
     for name in ("search_permits", "recent_changes"):
-        assert set(T.TOOLS[name].params.exclude) == {"within"}
+        assert set(T.TOOLS[name].params.exclude) - gated == {"within"}
+        assert gated.isdisjoint(T.TOOLS[name].schema["properties"])
         assert T.TOOLS[name].params.exclude["within"].strip()
         assert "within" not in T.TOOLS[name].schema["properties"]
     assert set(T.TOOLS["get_contractor"].params.exclude) == {"include_tallies"}

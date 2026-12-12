@@ -94,6 +94,9 @@ def description(spec_, path, name):
     return text(param(spec_, path, name).get("description"))
 
 
+MCP_DEFAULT_ROWS = 10
+
+
 @dataclass(frozen=True)
 class Params:
     """A tool's parameters: the routes it calls, plus what is deliberately not exposed."""
@@ -116,6 +119,11 @@ class Params:
                 if p.get("in") != "query" or p["name"] in self.exclude:
                     continue
                 out[self.rename.get(p["name"], p["name"])] = prop(p)
+        lim = out.get("limit")
+        if lim is not None and "default" not in self.overrides.get("limit", {}):
+            # The API meters distinct records per month and each row costs model context, so a
+            # tool asks for MCP_DEFAULT_ROWS unless told otherwise; the maximum stays the route's.
+            lim["default"] = min(lim.get("default", MCP_DEFAULT_ROWS), MCP_DEFAULT_ROWS)
         for arg, patch in self.overrides.items():
             if arg not in out:
                 raise KeyError(f"override names an argument the routes do not declare: {arg}")
@@ -186,10 +194,13 @@ def check(spec_, tools):
             if arg not in props:
                 problems.append(f"{tool.name}: route parameter {name} is not exposed")
             elif name not in p.rename and arg not in p.overrides:
-                want = prop(prm)
-                if props[arg] != want:
+                want, got = prop(prm), props[arg]
+                if arg == "limit":  # the tool's default is MCP_DEFAULT_ROWS by design
+                    want, got = ({k: v for k, v in d.items() if k != "default"}
+                                 for d in (want, got))
+                if got != want:
                     problems.append(f"{tool.name}: {name} does not match the spec: "
-                                    f"{props[arg]} != {want}")
+                                    f"{got} != {want}")
         for arg in p.required:
             if arg not in props:
                 problems.append(f"{tool.name}: required {arg} is not a property")
