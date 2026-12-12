@@ -820,7 +820,10 @@ def run_exports_get(args, out=sys.stdout):
     if "json" in ctype and not args.out and not args.sha256:
         _emit(_json(resp, url), args, out)
         return EXIT_OK
-    announced = _int_or_none(resp.headers.get("Content-Length"))
+    # Content-Length counts the encoded body; iter_content yields decoded bytes, so the
+    # count only checks out when the server sent the file without a content encoding.
+    announced = (None if resp.headers.get("Content-Encoding")
+                 else _int_or_none(resp.headers.get("Content-Length")))
     rows = _int_or_none(resp.headers.get("X-Export-Rows"))
     want = (args.sha256 or resp.headers.get("X-Export-Sha256") or "").strip().lower() or None
     parent = os.path.dirname(os.path.abspath(dest))

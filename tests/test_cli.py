@@ -520,6 +520,17 @@ def test_exports_get_refuses_a_short_file_or_a_wrong_sha256(env, tmp_path):
     assert rc == 0 and dest.read_bytes() == PARQUET
 
 
+def test_exports_get_trusts_the_sha_not_the_length_of_a_gzip_encoded_download(env, tmp_path):
+    # Content-Length is the compressed size; the bytes written are decoded.
+    dest = tmp_path / "x.parquet"
+    env["use"](FileResp(PARQUET, headers={"Content-Type": "application/vnd.apache.parquet",
+                                          "Content-Encoding": "gzip",
+                                          "Content-Length": str(len(PARQUET) // 2)}))
+    rc, _out, _err = run("exports", "get", RELEASE, EXPORT_FILE, "--exp", "1", "--sig", SIG,
+                         "--out", str(dest), "--sha256", hashlib.sha256(PARQUET).hexdigest())
+    assert rc == 0 and dest.read_bytes() == PARQUET
+
+
 def test_exports_get_reports_api_errors_as_the_api_sent_them(env):
     env["use"](Resp(404, err_body("not_found", "no such export file")))
     rc, out, err = run("exports", "get", RELEASE, EXPORT_FILE, "--exp", "1", "--sig", SIG)
