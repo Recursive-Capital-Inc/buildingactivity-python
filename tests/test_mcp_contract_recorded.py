@@ -122,12 +122,14 @@ def test_metrics_coverage_and_contractors_geo_id_rejects_a_zip():
 
 
 GEO_ROUTES = {"search_permits": "/v1/permits/search", "metrics": "/v1/metrics",
-              "coverage": "/v1/meta/coverage", "search_contractors": "/v1/contractors/search",
+              "coverage": "/v1/meta/coverage",
               "search_projects": "/v1/projects", "search_signals": "/v1/signals",
               "search_decisions": "/v1/decisions/search", "recent_changes": "/v1/changes"}
 
 
 def test_geo_id_text_names_only_what_its_route_accepts():
+    """Every geo_id description is the route's own spec text. search_contractors is the
+    one override: the spec advertises US there, which that route rejects (MCP-14)."""
     spec = json.loads(pathlib.Path("src/buildingactivity/cli/spec.json").read_text())
     for name, path in GEO_ROUTES.items():
         spec_desc = next(p["description"] for p in spec["paths"][path]["get"]["parameters"]
@@ -136,11 +138,14 @@ def test_geo_id_text_names_only_what_its_route_accepts():
         assert ("US" in text) == ("US" in spec_desc), name
         assert ("ZIP" in text or "94920" in text) == ("ZIP" in spec_desc
                                                       or "94920" in spec_desc), name
+    text = _schema("search_contractors")["properties"]["geo_id"]["description"]
+    assert "US" in text and "rejected" in text  # names it, but as invalid
+    assert "ZIP" not in text
 
 
 def test_search_permits_limit_bounds():
     p = _schema("search_permits")["properties"]["limit"]
-    assert p["minimum"] == 1 and p["maximum"] == 50 and p["default"] == 10
+    assert p["minimum"] == 1 and p["maximum"] == 200 and p["default"] == 50
 
 
 def test_every_string_property_has_a_description_and_no_san_rafael():

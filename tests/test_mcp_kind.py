@@ -24,7 +24,9 @@ def test_project_kinds_match_the_bundled_spec():
     assert all(re.fullmatch(r"[a-z_]+", k) for k in listed)
 
 
-def test_kind_description_matches_and_names_all_four():
+def test_kind_description_names_all_four():
+    """The spec text lists the four kinds in prose but runs past the description budget,
+    so both tools carry the compressed KIND_TEXT instead."""
     for name in ("search_signals", "search_projects"):
         desc = T.TOOLS[name].schema["properties"]["kind"]["description"]
         assert desc == T.KIND_TEXT

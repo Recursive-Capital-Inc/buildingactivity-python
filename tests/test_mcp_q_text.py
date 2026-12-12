@@ -25,18 +25,19 @@ def test_instructions_carry_the_q_rules():
 
 def test_search_permits_schema_matches_main():
     q = _prop("search_permits", "q")
-    assert "all words" in q["description"]  # q gained a description (proposal: API contract)
+    assert "all words" in q["description"]  # q keeps its compressed text
     limit = _prop("search_permits", "limit")
-    assert limit["description"] == "rows"
+    assert limit["description"] == "Page size (1 to 200)."  # the route's own text
+    assert limit["maximum"] == 200 and limit["default"] == 50
     cursor = _prop("search_permits", "cursor")
-    assert cursor["description"] == "next_cursor"
+    assert cursor["description"].startswith("Opaque keyset cursor")
 
 
 def test_tool_json_sizes_stay_under_budget():
     tools = T.list_tools()
-    assert len(json.dumps(tools)) < 16000
+    assert len(json.dumps(tools)) < 36000
     for t in tools:
-        assert len(json.dumps(t)) < 2000, t["name"]
+        assert len(json.dumps(t)) < 8500, t["name"]
 
 
 def test_q_is_passed_through_unchanged():

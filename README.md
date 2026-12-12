@@ -51,9 +51,10 @@ Local, over stdio (Claude Desktop, Cursor and most hosts):
   "env": {"BUILDINGACTIVITY_API_KEY": "<your key>"}}}}
 ```
 
-18 tools with short schemas and compact answers (default page 10, every answer under
-4,000 tokens): permits, properties, addresses, contractors, areas, metrics, coverage,
-projects, decisions, early signals, the change feed, work tags and your usage. Setup for
+19 tools generated from the API's OpenAPI spec, with compact answers (each route's own
+default page; a ten-row page stays under 4,000 tokens): permits, properties, addresses,
+contractors, areas, metrics, coverage, projects, decisions, early signals, the change
+feed, work tags and your usage. Setup for
 each client: [docs/connect.md](docs/connect.md); tools and answers:
 [docs/mcp.md](docs/mcp.md); running the hosted service: [docs/hosted.md](docs/hosted.md).
 

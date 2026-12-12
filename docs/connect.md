@@ -112,12 +112,13 @@ uvx --from 'buildingactivity[mcp]' buildingactivity-mcp      # with BUILDINGACTI
 
 ## What the assistant can do
 
-18 read-only tools: `resolve_address`, `get_property`, `search_permits`, `get_permit`,
+19 read-only tools: `resolve_address`, `get_property`, `search_permits`, `get_permit`,
 `permit_history`, `search_contractors`, `get_contractor`, `geo_lookup`, `metrics`,
-`coverage`, `search_projects`, `get_project`, `search_decisions`, `search_signals`,
-`get_signal`, `recent_changes`, `list_tags` and `my_usage`. Answers are compact (a page
-is 10 rows unless the assistant asks for more), and each tool call reports the records it
-used. Ask "how many records do I have left?" to see your plan through `my_usage`.
+`coverage`, `search_projects`, `get_project`, `search_decisions`, `get_decision`,
+`search_signals`, `get_signal`, `recent_changes`, `list_tags` and `my_usage`. Answers are
+compact (the page is the API route's own default, 10 to 100 rows, unless the assistant
+asks for more), and each tool call reports the records it used. Ask "how many records do
+I have left?" to see your plan through `my_usage`.
 
 ## Command line
 

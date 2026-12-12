@@ -64,11 +64,59 @@ def test_specsync_refuses_internal_markers(tmp_path, monkeypatch):
     assert not (tmp_path / "spec.json").exists()
 
 
+# ---- spec-drift: an unreachable API is not drift ----------------------------------------
+
+class _Resp:
+    def __init__(self, status, body=None):
+        self.status_code, self._body = status, body
+
+    def json(self):
+        return self._body
+
+
+def test_specsync_retries_5xx_with_backoff_then_succeeds(monkeypatch):
+    import requests
+
+    body = json.loads(specsync.bundled_path().read_text())
+    answers = [_Resp(503), _Resp(502), _Resp(200, body)]
+    calls, slept = [], []
+    monkeypatch.setattr(requests, "get", lambda url, **kw: (calls.append(url),
+                                                            answers.pop(0))[1])
+    out = specsync.load_source("https://api.example/openapi.json", waits=(1, 2, 3),
+                               sleep=slept.append)
+    assert out["paths"] == body["paths"] and len(calls) == 3
+    assert slept == [1, 2]
+
+
+def test_an_unreachable_api_is_a_labelled_failure_not_drift(monkeypatch, capsys):
+    import requests
+
+    calls = []
+    monkeypatch.setattr(requests, "get",
+                        lambda url, **kw: (calls.append(url), _Resp(503))[1])
+    monkeypatch.setattr(specsync.time, "sleep", lambda s: None)
+    assert specsync.main(["--from", "https://api.example/openapi.json", "--tries", "3"]) == 3
+    err = capsys.readouterr().err
+    assert "SPEC_SOURCE_UNAVAILABLE" in err and "not spec drift" in err
+    assert len(calls) == 3
+
+
+def test_a_configuration_4xx_is_not_retried(monkeypatch):
+    import requests
+
+    calls = []
+    monkeypatch.setattr(requests, "get",
+                        lambda url, **kw: (calls.append(url), _Resp(404))[1])
+    with pytest.raises(specsync.SourceUnavailable):
+        specsync.load_source("https://api.example/openapi.json", waits=(0,), sleep=lambda s: None)
+    assert len(calls) == 1
+
+
 # ---- package contents: only the CLI, the MCP server and the spec -------------------------
 
 ALLOWED = {"__init__.py", "cli/__init__.py", "cli/__main__.py", "cli/main.py",
            "cli/specsync.py", "cli/spec.json", "mcp/__init__.py", "mcp/__main__.py",
-           "mcp/server.py", "mcp/tools.py", "mcp/usage.py"}
+           "mcp/schemas.py", "mcp/server.py", "mcp/tools.py", "mcp/usage.py"}
 # Words that would mean crawler, connector or storage code slipped into the client.
 FORBIDDEN = (r"\bimport sqlite3\b", r"\bpsycopg\b", r"\bconnectors?\.", r"\bplaywright\b",
              r"\bselenium\b", r"\bbeautifulsoup|\bbs4\b", r"permit_intel", r"/Volumes/",

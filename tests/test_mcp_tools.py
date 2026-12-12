@@ -19,8 +19,15 @@ from buildingactivity.mcp import tools as T
 KEY = "k-mcp-secret-123"
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "responses.json"
 EXAMPLES = json.loads(FIXTURES.read_text())
+# The decision detail and ID routes are not in the recorded set; both return the same
+# decision objects the recorded search does, so they are derived from it, not invented.
+_DECISIONS = EXAMPLES["GET /v1/decisions/search"]["body"]["items"]
+EXAMPLES.setdefault("GET /v1/decisions/{decision_id}",
+                    {"status": 200, "body": _DECISIONS[0]})
+EXAMPLES.setdefault("GET /v1/decisions",
+                    {"status": 200, "body": {"items": _DECISIONS[:2], "meta": {}}})
 RECORD_TOOLS = {"search_permits", "get_permit", "search_projects", "get_project",
-                "search_decisions", "search_signals", "get_signal"}
+                "search_decisions", "get_decision", "search_signals", "get_signal"}
 
 
 class Resp:
@@ -88,7 +95,7 @@ def api(session=None, key=KEY):
 CALLS = {
     "resolve_address": {"address": "50 Barbaree Way, Tiburon, CA"},
     "get_property": {"id": "prp_vuoc6a72qoqzzmubcrva"},
-    "search_permits": {"address_id": "adr_vuoc6a72qoqzzmubcrva"},
+    "search_permits": {"address_id": ["adr_vuoc6a72qoqzzmubcrva"]},
     "get_permit": {"id": "pmt_dzptshzmc6mlibuavdrq"},
     "permit_history": {"id": "pmt_eb6tcugeh4nd4wbpaf2a"},
     "search_contractors": {"geo_id": "cty_06041", "tags": ["plumbing"]},
@@ -99,6 +106,7 @@ CALLS = {
     "search_projects": {"geo_id": "msa_31080", "min_value": 50000000},
     "get_project": {"id": "prj_drxydx7ulmdev7qg2ona"},
     "search_decisions": {"geo_id": "cty_48113", "category": ["rezoning"]},
+    "get_decision": {"id": "dec_nj6ldlibjised5x3v4kq"},
     "search_signals": {"geo_id": "cty_06037", "category": ["ceqa_nod"]},
     "get_signal": {"id": "sig_lwzmzsozu2zgi2tbki6q"},
     "recent_changes": {"geo_id": "cty_04013", "tags": ["solar"], "types": ["created"]},
@@ -112,7 +120,8 @@ PATHS = {
     "search_contractors": "/v1/contractors/search", "get_contractor": "/v1/contractors/ctr_",
     "geo_lookup": "/v1/geo/search", "metrics": "/v1/metrics", "coverage": "/v1/meta/coverage",
     "search_projects": "/v1/projects", "get_project": "/v1/projects/prj_",
-    "search_decisions": "/v1/decisions/search", "search_signals": "/v1/signals",
+    "search_decisions": "/v1/decisions/search", "get_decision": "/v1/decisions/dec_",
+    "search_signals": "/v1/signals",
     "get_signal": "/v1/signals/sig_", "recent_changes": "/v1/changes",
     "list_tags": "/v1/lists/tags", "my_usage": "/v1/usage",
 }
@@ -120,18 +129,22 @@ PATHS = {
 
 # ---- schemas ---------------------------------------------------------------------------
 
-def test_eighteen_tools_with_short_closed_schemas():
+PER_TOOL_MAX = 8500  # chars of one tool's JSON: search_permits carries 47 route filters
+LIST_MAX = 36000  # the whole list, about 7,600 tokens
+
+
+def test_nineteen_tools_with_closed_schemas():
     tools = T.list_tools()
-    assert len(tools) == 18 and set(CALLS) == {t["name"] for t in tools}
+    assert len(tools) == 19 and set(CALLS) == {t["name"] for t in tools}
     for t in tools:
         s = t["inputSchema"]
         assert s["type"] == "object" and s["additionalProperties"] is False
         assert set(s.get("required", ())) <= set(s["properties"])
         assert len(t["description"]) <= 200, t["name"]
-        assert len(json.dumps(t)) < 2000, t["name"]  # about 500 tokens
+        assert len(json.dumps(t)) < PER_TOOL_MAX, t["name"]
         for name, p in s["properties"].items():
             assert p.get("type") in ("string", "integer", "number", "boolean", "array"), name
-    assert len(json.dumps(tools)) < 16000  # the whole tool list stays near 4,000 tokens
+    assert len(json.dumps(tools)) < LIST_MAX
 
 
 def test_schemas_are_valid_json_schema_and_accept_the_example_calls():
@@ -168,53 +181,109 @@ def _enum(path, name):
     return set((cli._value_schema(s["items"]) if s.get("type") == "array" else s)["enum"])
 
 
-def test_enums_match_the_bundled_spec():
+def test_every_route_parameter_is_exposed_and_every_property_is_one():
+    """The schemas are built from the spec, so this checks both directions at once: no
+    route filter is hidden and no tool argument is one the API would ignore."""
+    assert T.drift() == []
+
+
+def test_limits_are_the_routes_own():
+    for name, path in [("search_permits", "/v1/permits/search"),
+                       ("search_signals", "/v1/signals"),
+                       ("search_projects", "/v1/projects"),
+                       ("search_decisions", "/v1/decisions/search"),
+                       ("search_contractors", "/v1/contractors/search"),
+                       ("recent_changes", "/v1/changes"),
+                       ("permit_history", "/v1/permits/{permit_id}/history")]:
+        route = _param(path, "limit")["schema"]
+        p = T.TOOLS[name].schema["properties"]["limit"]
+        assert p["maximum"] == route["maximum"], name
+        assert p["default"] == route.get("default"), name
+    assert T.TOOLS["search_permits"].schema["properties"]["limit"]["maximum"] == 200
+    assert T.TOOLS["recent_changes"].schema["properties"]["limit"]["maximum"] == 500
+    assert T.TOOLS["permit_history"].schema["properties"]["limit"]["maximum"] == 1000
+
+
+def test_enums_come_from_the_spec():
     assert set(T.PERMIT_SORTS) == _enum("/v1/permits/search", "sort")
     assert set(T.PERMIT_STATUSES) == _enum("/v1/permits/search", "status")
-    assert set(T.PERMIT_CLASSES) == _enum("/v1/permits/search", "category")
-    # contractor sort has no enum in the spec, only a description naming the values
-    desc = _param("/v1/contractors/search", "sort")["description"]
-    assert set(T.CONTRACTOR_SORTS) == set(re.findall(r"[a-z]+_[a-z_]+", desc))
-    assert set(T.PROJECT_SORTS) == _enum("/v1/projects", "sort")
-    # signal source has no enum (the source list grows with the store): the spec names
-    # the local sources and points at the route that lists every key the tool takes
-    desc = _param("/v1/signals", "source")["description"]
-    assert set(T.SIGNAL_SOURCES) == {"ceqanet", "legistar", "planning_case"}
-    assert all(re.search(rf"\b{k}\b", desc) for k in T.SIGNAL_SOURCES)
-    assert "/v1/signals/sources" in desc
+    assert set(T.PROJECT_TYPES) == _enum("/v1/projects", "type")
+    assert set(T.SIGNAL_KINDS) == _enum("/v1/signals", "kind")
+    assert set(T.GEO_LEVELS) == _enum("/v1/geo/search", "level")
+    # the spec's category enum omits unclassified although its text accepts it; the tool
+    # adds it (MCP-20) and must not invent anything else
+    assert set(T.PERMIT_CLASSES) - {"unclassified"} == _enum("/v1/permits/search", "category")
+    assert "unclassified" in _param("/v1/permits/search", "category")["description"]
 
 
-# The /v1 routes each tool may call, and tool arguments that are not API parameters.
-ROUTES_OF = {
-    "resolve_address": ["/v1/addresses/search"],
-    "get_property": ["/v1/properties/{id}", "/v1/properties/lookup", "/v1/properties/near"],
-    "search_permits": ["/v1/permits/search"], "get_permit": ["/v1/permits/{permit_id}"],
-    "permit_history": ["/v1/permits/{permit_id}/history"],
-    "search_contractors": ["/v1/contractors/search", "/v1/contractors/lookup"],
-    "get_contractor": ["/v1/contractors/{contractor_id}"], "geo_lookup": ["/v1/geo/search"],
-    "metrics": ["/v1/metrics"], "coverage": ["/v1/meta/coverage"],
-    "search_projects": ["/v1/projects"], "get_project": ["/v1/projects/{project_id}",
-                                                          "/v1/projects/batch"],
-    "search_decisions": ["/v1/decisions/search"], "search_signals": ["/v1/signals"],
-    "get_signal": ["/v1/signals/{signal_id}", "/v1/signals/batch"],
-    "recent_changes": ["/v1/changes", "/v1/webhooks/{webhook_id}"],
-    "list_tags": ["/v1/lists/tags"], "my_usage": ["/v1/usage"],
-}
-NOT_PARAMS = {("resolve_address", "address"), ("get_property", "id"),
-              ("get_project", "items"), ("get_project", "ids"),
-              ("get_signal", "ids"), ("recent_changes", "webhook_id")}
+def test_description_only_vocabs_still_match_the_spec_text():
+    """Four vocabs have no enum in the spec, only a description naming the values."""
+    for path, name, values in [("/v1/contractors/search", "sort", T.CONTRACTOR_SORTS),
+                               ("/v1/changes", "types", T.CHANGE_TYPES),
+                               ("/v1/changes", "fields", T.CHANGE_FIELDS),
+                               ("/v1/metrics", "group_by", T.METRIC_DIMS)]:
+        text = _param(path, name)["description"]
+        for v in values:
+            assert re.search(rf"\b{re.escape(v)}\b", text), (path, name, v)
 
 
-@pytest.mark.parametrize("name", sorted(CALLS))
-def test_every_tool_argument_is_a_parameter_of_its_route(name):
-    """The MCP tools are hand-written, the CLI is generated: this keeps the tools honest
-    when specsync brings in a changed API (a renamed or removed parameter fails here)."""
-    paths = cli.load_spec()["paths"]
-    params = {x["name"] for r in ROUTES_OF[name] for x in paths[r]["get"].get("parameters", [])
-              if x["in"] == "query"}
-    for arg in T.TOOLS[name].schema["properties"]:
-        if (name, arg) not in NOT_PARAMS and not (arg == "id" and "{" in ROUTES_OF[name][0]):
-            assert arg in params, (name, arg, sorted(params))
+def test_the_audit_filters_are_exposed():
+    """The filters MCP-4..MCP-10 named, by tool, in one place (drift() covers the rest)."""
+    wanted = {
+        "search_permits": {"zip", "agency", "city", "county", "contractor_license", "type",
+                           "project_key", "max_value", "has_value", "has_contractor",
+                           "include_suspect", "construction_only", "finaled_from",
+                           "finaled_to", "permit_from", "permit_to", "updated_from",
+                           "updated_to", "first_seen_from", "first_seen_to",
+                           "min_approval_days", "min_construction_days", "bbox", "lat",
+                           "lon", "radius_km", "owner", "applicant", "state"},
+        "search_signals": {"include", "event_type", "stage", "stage_from", "state"},
+        "search_decisions": {"source", "subcategory", "has_address", "project_id",
+                             "include_count"},
+        "search_contractors": {"classification", "license_status", "min_permits",
+                               "min_value", "include_tallies", "kind"},
+        "recent_changes": {"contractor_id", "backfill"},
+        "search_projects": {"changed_since", "party", "party_role", "apn", "address",
+                            "address_id", "stage_changed_since", "state"},
+    }
+    for name, params in wanted.items():
+        props = T.TOOLS[name].schema["properties"]
+        assert not params - set(props), (name, sorted(params - set(props)))
+
+
+def test_the_excluded_parameters_are_few_and_documented():
+    for name in ("search_permits", "recent_changes"):
+        assert set(T.TOOLS[name].params.exclude) == {"within"}
+        assert T.TOOLS[name].params.exclude["within"].strip()
+        assert "within" not in T.TOOLS[name].schema["properties"]
+    assert set(T.TOOLS["get_contractor"].params.exclude) == {"include_tallies"}
+
+
+def test_a_new_route_parameter_appears_with_no_code_change():
+    """The contract for the spec growing: a new query parameter (permit_number on the
+    permit search, a licence number on the contractor search) is exposed and sent without
+    a code change, because the schema and the wire map are built from the spec."""
+    spec = copy.deepcopy(cli.load_spec())
+
+    def add(path, name, desc):
+        spec["paths"][path]["get"]["parameters"].append({
+            "name": name, "in": "query", "required": False, "description": desc,
+            "schema": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                       "title": name.replace("_", " ").title()}})
+
+    add("/v1/permits/search", "permit_number", "The issuer's permit number, exactly.")
+    add("/v1/contractors/search", "license_number", "A contractor licence number.")
+    tools = {t["name"]: t for t in T.list_tools(spec)}
+    assert tools["search_permits"]["inputSchema"]["properties"]["permit_number"]["type"] \
+        == "string"
+    assert "license_number" in tools["search_contractors"]["inputSchema"]["properties"]
+    # the handler sends any argument its route declares
+    assert T.TOOLS["search_permits"].params.wire({"permit_number": "B35933"}, spec_=spec) \
+        == {"permit_number": "B35933"}
+    assert T.TOOLS["search_contractors"].params.wire(
+        {"license_number": "888104"}, route="/v1/contractors/search", spec_=spec) \
+        == {"license_number": "888104"}
+    assert T.drift(spec) == []
 
 
 # ---- every tool against the fixture server ---------------------------------------------
@@ -247,7 +316,7 @@ def test_search_permits_sends_the_filters_and_returns_compact_rows():
     params = srv.calls[0][1]
     assert params == {"address_id": "adr_x", "tags": "solar,-pool", "status": "issued,finaled",
                       "include_count": "true", "cursor": "abc", "sort": "issued_desc",
-                      "limit": 10}
+                      "limit": 50}
     row = out["items"][0]
     assert row["id"].startswith("pmt_") and row["source_url"].startswith("https://")
     assert "provenance" not in row and "first_seen" not in row
@@ -286,16 +355,19 @@ def test_contractor_license_goes_to_lookup():
 # ---- token budget ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", sorted(CALLS))
-def test_default_page_stays_under_the_token_budget(name):
-    """Default page sizes, every row present and every text field at its worst case."""
+def test_a_ten_row_page_stays_under_the_token_budget(name):
+    """Compaction, not a small default page, keeps an answer small: ten rows of every text
+    field at its worst case stay under the budget. The default page itself is the route's
+    own default (up to 500 on the change feed), which the caller narrows with limit."""
     srv = FixtureServer(pad_to=50)
     out, err = T.call_tool(name, CALLS[name], api(srv))
     assert not err, out
     limit = srv.calls[0][1].get("limit")
     if "items" in out and limit:
-        assert len(out["items"]) <= 50
-    text = T.to_text(out if not limit else {**out, "items": out["items"][:limit]})
-    assert T.estimate_tokens(text) < T.TOKEN_BUDGET, (name, T.estimate_tokens(text))
+        assert len(out["items"]) <= 50  # the fixture ignores limit; the API does not
+    page = {**out, "items": out["items"][:10]} if "items" in out else out
+    assert T.estimate_tokens(T.to_text(page)) < T.TOKEN_BUDGET, (name,
+                                                                 T.estimate_tokens(T.to_text(page)))
 
 
 def test_text_is_clipped():
@@ -306,16 +378,41 @@ def test_text_is_clipped():
 
 # ---- errors and the key -----------------------------------------------------------------
 
-def test_api_errors_pass_through_in_the_v1_shape():
-    body = {"error": {"type": "credit_exhausted", "message": "no records left",
-                      "param": None, "doc_url": "/docs/api/v1.md"},
+def test_api_errors_pass_the_apis_body_through_intact():
+    """MCP-11: doc_url, details and a 402 gate's areas_needed/upgrade_url are the parts a
+    caller can act on, so none of the API's error body is rebuilt away."""
+    body = {"error": {"type": "area_not_entitled", "message": "outside your feed",
+                      "param": None, "doc_url": "https://buildingactivity.com/api/errors#x",
+                      "details": [{"loc": ["query", "geo_id"], "msg": "no state 'US'"}],
+                      "areas_needed": ["cty_06041"],
+                      "upgrade_url": "https://buildingactivity.com/pricing"},
+            "areas_needed": ["cty_06041"],
             "request_id": "req_" + "b" * 32}
     out, err = T.call_tool("get_permit", {"id": "pmt_x"}, api(FixtureServer(status=402, body=body)))
-    assert err and out == {"error": {"type": "credit_exhausted", "message": "no records left",
-                                     "param": None}, "status": 402,
-                           "request_id": "req_" + "b" * 32, "records_charged": 0}
+    assert err and out["status"] == 402 and out["records_charged"] == 0
+    assert out["error"]["type"] == "area_not_entitled"
+    assert out["error"]["doc_url"] == "https://buildingactivity.com/api/errors#x"
+    assert out["error"]["details"] == [{"loc": ["query", "geo_id"], "msg": "no state 'US'"}]
+    assert out["error"]["areas_needed"] == ["cty_06041"]
+    assert out["error"]["upgrade_url"] == "https://buildingactivity.com/pricing"
+    assert out["areas_needed"] == ["cty_06041"]  # a top-level sibling survives too
+    assert out["request_id"] == "req_" + "b" * 32
     out, err = T.call_tool("get_permit", {"id": "pmt_x"}, api(FixtureServer(status=502)))
     assert err and out["error"]["type"] == "server_error" and out["status"] == 502
+
+
+def test_a_429_carries_retry_after_and_rate_limit_remaining():
+    class Limited:
+        def get(self, url, params=None, headers=None, timeout=None):
+            return Resp(429, {"error": {"type": "rate_limited", "message": "slow down",
+                                        "param": None}},
+                        {"Retry-After": "7", "X-RateLimit-Remaining": "0",
+                         "X-Request-Id": "req_" + "d" * 32})
+
+    out, err = T.call_tool("geo_lookup", {"q": "Marin"}, T.Api("http://fixture", KEY, Limited()))
+    assert err and out["status"] == 429
+    assert out["retry_after"] == 7 and out["rate_limit_remaining"] == 0
+    assert out["error"]["type"] == "rate_limited"
 
 
 def test_wrong_key_is_auth_error_and_missing_key_never_calls(monkeypatch):
@@ -362,13 +459,25 @@ def test_signals_carry_stage_size_and_source_url():
                            api(srv))
     assert not err, out
     assert srv.calls[0][1] == {"geo_id": "cty_06037", "large_only": "true", "min_value": 1e6,
-                               "source": "ceqanet", "limit": 10}
+                               "source": "ceqanet", "limit": 50}
     row = out["items"][0]
-    assert row["id"].startswith("sig_") and row["stage"] and row["source_url"].startswith("https://")
+    assert row["id"].startswith("sig_") and row["status"] == "approved"
+    assert row["source_url"].startswith("https://")
     out, err = T.call_tool("get_signal", {"id": "sig_lwzmzsozu2zgi2tbki6q"}, api())
     item = out["item"]
     assert item["size"] == {"units": 120.0, "sqft": 80472.0, "acres": 3.13}
     assert item["apns"] == ["646-100-7100"] and item["project_id"].startswith("prj_")
+
+
+def test_signal_stage_and_status_are_separate_fields():
+    """MCP-13: `stage` is the canonical lifecycle stage, `status` the source's own text;
+    the tool used to report status under the key `stage`."""
+    body = {"items": [{"id": "sig_x", "stage": "entitlement", "status": "Agenda Ready",
+                       "url": "https://a"}], "next_cursor": None}
+    out, err = T.call_tool("search_signals", {}, api(FixtureServer(status=200, body=body)))
+    assert not err, out
+    assert out["items"][0]["stage"] == "entitlement"
+    assert out["items"][0]["status"] == "Agenda Ready"
 
 
 def test_signals_pass_national_sources_through():
@@ -378,7 +487,7 @@ def test_signals_pass_national_sources_through():
     args = {"geo_id": "WY", "source": ["wy_wogcc_apd", "national"]}
     out, err = T.call_tool("search_signals", args, api(srv))
     assert not err, out
-    assert srv.calls[0][1] == {"geo_id": "WY", "source": "wy_wogcc_apd,national", "limit": 10}
+    assert srv.calls[0][1] == {"geo_id": "WY", "source": "wy_wogcc_apd,national", "limit": 50}
     schema = next(t for t in T.list_tools() if t["name"] == "search_signals")
     assert "enum" not in schema["inputSchema"]["properties"]["source"]["items"]
 
@@ -389,7 +498,7 @@ def test_recent_changes_rows_and_resume_cursor():
                                               "since": "2026-10-15"}, api(srv))
     assert not err, out
     assert srv.calls[0][1] == {"geo_id": "cty_04013", "tags": "solar",
-                               "since": "2026-10-15", "limit": 10}
+                               "since": "2026-10-15", "limit": 100}
     row = out["items"][0]
     assert row["type"] == "created" and row["permit_id"].startswith("pmt_")
     assert row["source_url"].startswith("https://") and row["address"]
