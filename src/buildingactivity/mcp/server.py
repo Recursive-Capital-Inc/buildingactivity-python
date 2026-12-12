@@ -9,9 +9,12 @@ BUILDINGACTIVITY_API_KEY. Streamable HTTP uses each caller's own key, from `X-AP
 `Authorization: Bearer <key>` or, for clients that cannot send headers (ChatGPT and
 Claude connectors without header support), the URL path `/mcp/<key>`. Requests without a
 key get 401 unless --use-env-key is given for a single-user local setup. Keys and request
-paths are never logged. Each tool call and each `initialize` leaves one usage event
+paths are never logged. GET /healthz answers 200 without a key. Every other path outside
+`/mcp` answers 404, including `/.well-known/oauth-*`: the server has no OAuth, so a
+connector must use the `/mcp/<key>` URL with no authentication instead of discovery.
+Each tool call and each `initialize` leaves one usage event
 (usage.py: sha256 key ref, tool, outcome, latency, argument names and sizes, client name and
-version; never the key or an argument value). GET /healthz answers 200 without a key. Needs the optional extra:
+version; never the key or an argument value). Needs the optional extra:
 pip install 'buildingactivity[mcp]'.
 """
 import argparse
@@ -51,13 +54,24 @@ INIT_BODY_CAP = 64 * 1024
 log = logging.getLogger("buildingactivity.mcp")
 
 
+CONNECT_URL = "https://mcp.buildingactivity.com/mcp/<key>"
+OAUTH_UNSUPPORTED = {"error": f"oauth not supported; use {CONNECT_URL}"}
+NOT_FOUND = {"error": "not found"}
+
+
 def _version():
+    """The installed package version (pyproject.toml / the release tag).
+
+    Read from the distribution metadata so /healthz and serverInfo.version identify the
+    build that is actually running. A source tree that is not installed as a distribution
+    (PYTHONPATH=src) answers "unknown" rather than claiming a version it does not have.
+    """
     try:
         from importlib.metadata import version
 
         return version("buildingactivity")
     except Exception:  # noqa: BLE001 - not installed as a distribution (PYTHONPATH=src)
-        return "0.1.0"
+        return "unknown"
 
 
 def request_key(headers):
@@ -169,47 +183,75 @@ async def _json(send, status, body, extra=()):
 
 
 class RequireKey:
-    """ASGI wrapper for the HTTP transport. GET /healthz: 200, no key. `<path>/<key>`:
-    the key moves into an X-API-Key header and the path becomes `<path>` (for clients
-    that can only be given a URL). Any other HTTP request without a key: 401."""
+    """ASGI wrapper for the HTTP transport, and the whole public route table.
+
+    GET /healthz: 200, no key, with the installed package version. `/.well-known/*`: 404
+    with a pointer to the connect URL, so a client that failed a 401 does not retry OAuth
+    discovery against an authorization server that does not exist. `<path>/<key>`: the key
+    moves into an X-API-Key header and the path becomes `<path>` (for clients that can only
+    be given a URL). `<path>` without a key: 401 with a bearer challenge. Any other path:
+    404. Nothing outside `/mcp` ever answers 401 or `WWW-Authenticate`.
+    """
 
     def __init__(self, app, path="/mcp", require=True, usage=None):
         self.app, self.path, self.require = app, path.rstrip("/"), require
         self.usage = usage
 
+    async def _unauthorized(self, send):
+        await _json(send, 401, {"error": {
+            "type": "auth_error", "param": None,
+            "message": "send your BuildingActivity API key as X-API-Key, "
+                       "Authorization: Bearer <key>, or in the URL as "
+                       f"{self.path}/<key>"}},
+                    [(b"www-authenticate", b"Bearer")])
+
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            path = scope.get("path") or ""
-            if path == "/healthz":
-                await _json(send, 200, {"ok": True, "version": _version()})
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        if path == "/healthz":
+            await _json(send, 200, {"ok": True, "version": _version()})
+            return
+        if path.startswith("/.well-known/"):
+            # No OAuth here. 404 (not 401) is the MCP auth spec's answer and the one that
+            # stops Claude.ai/ChatGPT discovery; the body names the URL that does work.
+            await _json(send, 404, OAUTH_UNSUPPORTED)
+            return
+        if path == self.path or path == self.path + "/":
+            key = ""
+        elif path.startswith(self.path + "/"):
+            key = path[len(self.path) + 1:].strip("/")
+            if "/" in key:  # /mcp/a/b is a path, not a key: no such route
+                await _json(send, 404, NOT_FOUND)
                 return
-            key = path[len(self.path) + 1:].strip("/") if path.startswith(
-                self.path + "/") else ""
-            try:
-                key_bytes = key.encode("ascii") if key and "/" not in key else b""
-            except UnicodeEncodeError:  # no real key is non-ASCII: treat as no key
-                key_bytes, scope = b"", dict(scope, path=self.path + "/invalid")
-            via_name = KEY_VIA_HEADER.encode()
-            kept = [h for h in scope.get("headers") or [] if h[0].lower() != via_name]
-            if key_bytes:
-                scope = dict(scope, path=self.path, raw_path=self.path.encode(),
-                             headers=[*(h for h in kept if h[0].lower() != b"x-api-key"),
-                                      (b"x-api-key", key_bytes), (via_name, b"path")])
+        else:
+            await _json(send, 404, NOT_FOUND)
+            return
+        try:
+            key_bytes = key.encode("ascii") if key else b""
+        except UnicodeEncodeError:  # no real key is non-ASCII: an unusable key, not a route
+            if self.require:
+                await self._unauthorized(send)
             else:
-                scope = dict(scope, headers=kept)
-            headers = {k.decode("latin-1").lower(): v.decode("latin-1")
-                       for k, v in scope.get("headers") or []}
-            if self.require and not request_key(headers):
-                await _json(send, 401, {"error": {
-                    "type": "auth_error", "param": None,
-                    "message": "send your BuildingActivity API key as X-API-Key, "
-                               "Authorization: Bearer <key>, or in the URL as "
-                               f"{self.path}/<key>"}},
-                            [(b"www-authenticate", b"Bearer")])
-                return
-            if (self.usage is not None and scope.get("method") == "POST"
-                    and scope.get("path") == self.path and request_key(headers)):
-                receive = await self._watch_initialize(headers, receive)
+                await _json(send, 404, NOT_FOUND)
+            return
+        via_name = KEY_VIA_HEADER.encode()
+        kept = [h for h in scope.get("headers") or [] if h[0].lower() != via_name]
+        if key_bytes:
+            scope = dict(scope, path=self.path, raw_path=self.path.encode(),
+                         headers=[*(h for h in kept if h[0].lower() != b"x-api-key"),
+                                  (b"x-api-key", key_bytes), (via_name, b"path")])
+        else:
+            scope = dict(scope, headers=kept)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers") or []}
+        if self.require and not request_key(headers):
+            await self._unauthorized(send)
+            return
+        if (self.usage is not None and scope.get("method") == "POST"
+                and scope.get("path") == self.path and request_key(headers)):
+            receive = await self._watch_initialize(headers, receive)
         await self.app(scope, receive, send)
 
     async def _watch_initialize(self, headers, receive):

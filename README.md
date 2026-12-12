@@ -36,10 +36,12 @@ network. Details: [docs/cli.md](docs/cli.md).
 
 ## MCP server
 
-Hosted, nothing to install: `https://mcp.buildingactivity.com/mcp` with your key as an
-`X-API-Key` (or `Authorization: Bearer`) header. Clients that can only take a URL
-(ChatGPT connectors, Claude connectors without header support) use
-`https://mcp.buildingactivity.com/mcp/<your key>`; treat that URL as a secret.
+Hosted, nothing to install. In Claude.ai or ChatGPT, add a custom connector with the URL
+`https://mcp.buildingactivity.com/mcp/<your key>` and authentication **No authentication**:
+those connectors cannot send a request header. Treat that URL as a secret — it contains your
+key. Clients that can send a header (Cursor, Claude Code, VS Code, Claude connectors with a
+**Request headers** section) use `https://mcp.buildingactivity.com/mcp` with `X-API-Key`
+(or `Authorization: Bearer`) instead.
 
 Local, over stdio (Claude Desktop, Cursor and most hosts):
 
