@@ -1,15 +1,21 @@
 # buildingactivity: the command line client
 
-A small CLI over the BuildingActivity API v1. Every command is generated from the OpenAPI
+A small CLI over the BuildingActivity API v1. Commands are generated from the OpenAPI
 document bundled with the package (`src/buildingactivity/cli/spec.json`, the /v1 part of
-the API's `/openapi.json`), so commands and flags always match the API. JSON goes to
-stdout, errors go to stderr as JSON, and the exit code says what happened. Stdlib plus
-`requests` only.
+the API's `/openapi.json`), so commands and flags match the API. Every `/v1` route has one
+command (`tests/test_cli.py` checks that against the bundled spec); the reads are generated
+and the two writes, `webhooks create` and `webhooks delete`, are hand-written. `/v0` is the
+earlier API and has no commands. JSON goes to stdout, errors go to stderr as JSON, and the
+exit code says what happened. Stdlib plus `requests` only. `buildingactivity --version`
+prints the package version and the bundled spec version.
 
 ## Install
 
+Python 3.11 or newer is required. On macOS the system `python3` is 3.9, which pipx and pip
+refuse without saying why, so name the interpreter: `brew install python@3.12`, then
+
 ```
-pipx install buildingactivity        # or: uv tool install buildingactivity
+pipx install --python 3.12 buildingactivity        # or: uv tool install buildingactivity
 ```
 
 `python -m buildingactivity.cli` runs the same thing.
@@ -52,7 +58,9 @@ each flag with its description, allowed values and an example.
 | `projects list --geo-id msa_31080 --min-value 50000000`, `projects get prj_...` | `/v1/projects...` |
 | `decisions search --geo-id cty_48113 --category rezoning` | `/v1/decisions/search` |
 | `metrics --geo-id cty_06041 --group-by month` | `GET /v1/metrics` |
-| `webhooks list`, `webhooks get ID`, `webhooks deliveries ID` | `GET /v1/webhooks...` (read only: create and delete webhooks with a POST or DELETE to the API) |
+| `webhooks list`, `webhooks get ID`, `webhooks deliveries ID` | `GET /v1/webhooks...` |
+| `webhooks create --url https://example.com/hook --filter '{"geo_id":"CA"}'`, `webhooks delete ID` | `POST /v1/webhooks`, `DELETE /v1/webhooks/{webhook_id}` |
+| `exports list`, `exports get --url <signed url> --out FILE` (or `exports get RELEASE FILE --exp EXP --sig SIG`) | `GET /v1/exports...`, downloadable Parquet files |
 | `meta coverage`, `meta release`, `meta data-dictionary`, `lists tags`, `usage` | free routes |
 
 A statewide list with no date range can answer 400 `query_too_broad`; narrow it with
@@ -67,12 +75,28 @@ Extra commands:
   `--once` stops when caught up, `--max-records N` after N changes. It takes the feed's
   filters as flags; backfill created events are left out unless `--include-backfill`.
 - `schema [command]`: the command list, or one command's parameters, offline, no key.
+- `exports get`: downloads one export file to `--out` (default: the file's own name in the
+  current directory). Pass the signed `url` that `exports list` printed (`--url`), or the
+  release and file plus `--exp` and `--sig`; the bytes are streamed, the server's
+  `Content-Length` is checked, and a mismatch writes nothing. `manifest.json` prints as
+  JSON unless `--out` names a file, and `--sha256` checks a file against the value in the
+  release manifest. Prints `{"path", "bytes", "rows", "sha256", "content_type"}`.
+- `webhooks create --url URL [--filter JSON] [--since ...]`: `POST /v1/webhooks`, the
+  filter being the change feed's filters as a JSON object (`geo_id`, `tags`,
+  `contractor_id`, `types`, `fields`, `include_backfill`...).
+- `webhooks delete ID`: `DELETE /v1/webhooks/{webhook_id}`, which stops its deliveries.
+
+`--dry-run` on the two write commands prints `{"method", "url", "body"}` and calls nothing.
 
 ## Output and pagination
 
 Without `--limit` a list command fetches one page (the API's default size) and prints the
 response as is, `next_cursor` included. `--limit N` fetches until N items, following
-`next_cursor`; `--limit all` follows it to the end. `--max-records N` caps the total
+`next_cursor`; it is sent as each request's `limit`, so a cap smaller than one page never
+leaves records between what you got and where the cursor points. If a response carries more
+items than were asked for, the CLI drops that page's cursor (`next_cursor` null and
+`cli.truncated` true) rather than hand back a cursor that skips records. `--limit all`
+follows `next_cursor` to the end. `--max-records N` caps the total
 whatever `--limit` says (records are what the API meters). `--page-size` sets items per
 request. Pages are merged into one body: the list holds every item, `next_cursor` is where
 to resume (null at the end), and `cli` reports `pages` and `records`. `--compact` prints
@@ -92,7 +116,7 @@ https://api.buildingactivity.com/v1/permits/search?geo_id=cty_06041&tags=solar&l
 | 2 | missing or invalid API key (401, 403) | `auth_error` |
 | 3 | rate limited (429) after the retries | `rate_limited` |
 | 4 | monthly records used up (402) | `credit_exhausted` |
-| 5 | server error (5xx) or network failure | `server_error`, `network_error` |
+| 5 | server error (5xx), network failure, or a download whose size or sha256 disagrees | `server_error`, `network_error`, `checksum_mismatch` |
 
 Errors on stderr carry `error`, `code`, `error_type`, the HTTP `status`, the API's own
 `api_error_type`, `param` and `request_id`. A 429 is retried up to `--retries` times
