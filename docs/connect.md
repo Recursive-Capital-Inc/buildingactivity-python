@@ -104,15 +104,18 @@ used. Ask "how many records do I have left?" to see your plan through `my_usage`
 
 ## Command line
 
-The same package has a command line client for scripts and pipelines:
+The same package has a command line client for scripts and pipelines (Python 3.11 or newer;
+on macOS, `pipx install --python 3.12 buildingactivity`):
 
 ```
-pipx install buildingactivity
+pipx install --python 3.12 buildingactivity
 export BUILDINGACTIVITY_API_KEY=<your key>       # or: buildingactivity config set-key
 buildingactivity permits search --geo-id cty_06041 --tags solar --limit 20
 buildingactivity changes tail --geo-id CA --tags solar      # follow new permits
 buildingactivity schema                                     # every command
 ```
 
-Every API route is a command, generated from the API's own OpenAPI document. Output is
-JSON; exit codes tell scripts what happened (2 bad key, 3 rate limited, 4 records used up).
+Every `/v1` route is a command, generated from the API's own OpenAPI document (the two
+writes, `webhooks create` and `webhooks delete`, are hand-written; `/v0` is the earlier API
+and has no commands). Output is JSON; exit codes tell scripts what happened (2 bad key,
+3 rate limited, 4 records used up).

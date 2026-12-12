@@ -9,13 +9,16 @@ from [buildingactivity.com](https://buildingactivity.com/api).
 
 ## Install
 
+Python 3.11 or newer is required (`python3 --version`; on macOS the system `python3` is 3.9,
+so `brew install python@3.12` first, then pass `--python 3.12` to pipx):
+
 ```
-pipx install buildingactivity            # the CLI: `buildingactivity`
-pipx install 'buildingactivity[mcp]'     # adds the MCP server: `buildingactivity-mcp`
+pipx install --python 3.12 buildingactivity            # the CLI: `buildingactivity`
+pipx install --python 3.12 'buildingactivity[mcp]'     # adds the MCP server: `buildingactivity-mcp`
 ```
 
 Or with uv: `uv tool install buildingactivity` (add `--with mcp --with uvicorn`, or install
-`'buildingactivity[mcp]'`). Python 3.11 or newer. The CLI needs only `requests`.
+`'buildingactivity[mcp]'`). The CLI needs only `requests`.
 
 ## CLI
 
@@ -30,9 +33,12 @@ buildingactivity schema                      # every command, offline
 ```
 
 Commands are generated from the API's OpenAPI document bundled with the package, so every
-API route and parameter has a command and a flag. JSON on stdout, JSON errors on stderr,
-exit codes 0 ok, 1 client error, 2 auth, 3 rate limited, 4 records used up, 5 server or
-network. Details: [docs/cli.md](docs/cli.md).
+`/v1` route has a command and its flags come from the same document: the reads are generated
+and `webhooks create` / `webhooks delete` are the two hand-written writes, so "every route is
+a command" is checked by the tests against the bundled spec. `/v0` is the earlier API and has
+no commands. `buildingactivity --version` prints the package and bundled spec versions. JSON
+on stdout, JSON errors on stderr, exit codes 0 ok, 1 client error, 2 auth, 3 rate limited,
+4 records used up, 5 server or network. Details: [docs/cli.md](docs/cli.md).
 
 ## MCP server
 

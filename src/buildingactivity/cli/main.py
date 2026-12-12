@@ -19,14 +19,19 @@ The key comes from BUILDINGACTIVITY_API_KEY or the config file and is never prin
 import argparse
 import email.utils
 import getpass
+import hashlib
 import json
 import os
 import random
+import re
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from importlib import resources
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from buildingactivity import __version__ as PACKAGE_VERSION
 
 EXIT_OK, EXIT_CLIENT, EXIT_AUTH, EXIT_RATE, EXIT_CREDITS, EXIT_SERVER = range(6)
 ENV_KEY = "BUILDINGACTIVITY_API_KEY"
@@ -38,6 +43,15 @@ SPEC_FILE = "spec.json"
 V1 = "/v1"
 MAX_RETRY_WAIT = 300.0
 CHANGES_KEY = "GET /v1/changes"
+
+# Commands written by hand rather than generated: the download (it writes a file) and the
+# two write routes. Every other /v1 route is generated from its GET operation, which
+# tests/test_cli.py checks against the bundled spec (so "every route is a command" is true).
+CUSTOM_OPS = {
+    "exports get": "GET /v1/exports/{release}/{file}",
+    "webhooks create": "POST /v1/webhooks",
+    "webhooks delete": "DELETE /v1/webhooks/{webhook_id}",
+}
 
 _sleep = time.sleep  # tests replace this
 
@@ -267,15 +281,21 @@ def _fail(resp, url):
                     param=err.get("param"), request_id=rid, url=url)
 
 
-def request(session, url, params, key, opts):
-    """GET with retries on 429 (Retry-After honored). Returns the decoded JSON body."""
+ACCEPT = "application/json"
+PARQUET = "application/vnd.apache.parquet"
+
+
+def _headers(key, accept=ACCEPT):
+    return {"X-API-Key": key, "Accept": accept}
+
+
+def _exchange(call, url, opts):
+    """Make one HTTP call, retrying 429 up to opts.retries; raise on any non-200."""
     import requests
     attempt = 0
     while True:
         try:
-            resp = session.get(url, params=params, headers={"X-API-Key": key,
-                                                            "Accept": "application/json"},
-                               timeout=opts.timeout)
+            resp = call()
         except requests.RequestException as exc:
             raise CliError(f"{type(exc).__name__}: cannot reach {url}", EXIT_SERVER,
                            "network_error", url=url) from None
@@ -288,11 +308,46 @@ def request(session, url, params, key, opts):
             if resp.status_code == 429:
                 err.message = f"rate limited after {attempt} retries: {err.message}"
             raise err
-        try:
-            return resp.json()
-        except ValueError:
-            raise CliError(f"response from {url} is not JSON", EXIT_SERVER, "server_error",
-                           url=url) from None
+        return resp
+
+
+def _json(resp, url):
+    try:
+        return resp.json()
+    except ValueError:
+        raise CliError(f"response from {url} is not JSON", EXIT_SERVER, "server_error",
+                       url=url) from None
+
+
+def request(session, url, params, key, opts):
+    """GET with retries on 429 (Retry-After honored). Returns the decoded JSON body."""
+    return _json(_exchange(lambda: session.get(url, params=params, headers=_headers(key),
+                                               timeout=opts.timeout), url, opts), url)
+
+
+def request_stream(session, url, params, key, opts):
+    """GET whose body stays unread (an export file); returns the live response to stream."""
+    return _exchange(lambda: session.get(url, params=params,
+                                         headers=_headers(key, f"{PARQUET}, {ACCEPT}"),
+                                         timeout=opts.timeout, stream=True), url, opts)
+
+
+def write_request(session, method, url, key, opts, body=None):
+    """POST or DELETE under the same retry and error rules; returns the decoded JSON body."""
+    send = getattr(session, method.lower())
+
+    def call():
+        headers = _headers(key)
+        if body is None:
+            return send(url, headers=headers, timeout=opts.timeout)
+        return send(url, json=body, headers={**headers, "Content-Type": "application/json"},
+                    timeout=opts.timeout)
+
+    resp = _exchange(call, url, opts)
+    try:
+        return resp.json()
+    except ValueError:
+        return {}
 
 
 def prepared_url(url, params):
@@ -389,14 +444,29 @@ def add_op_arguments(parser, op):
         parser.add_argument("--cursor", dest="q_cursor", help="start from this next_cursor")
 
 
+def _exports_get_arguments(parser):
+    """`exports get` downloads a file, so --url and --out replace the raw exp/sig flags."""
+    parser.add_argument("release", nargs="?", help="release name, from `exports list`")
+    parser.add_argument("file", nargs="?", help="file path in the release, from `exports list`")
+    parser.add_argument("--exp", type=int, help="expiry (unix seconds) from the signed URL")
+    parser.add_argument("--sig", help="signature from the signed URL")
+    parser.add_argument("--url", help="the signed `url` that `exports list` printed; release, "
+                        "file, exp and sig are read from it")
+    parser.add_argument("--out", help="where to write the file, or a directory (default: the "
+                        "file's own name in the current directory)")
+    parser.add_argument("--sha256", help="expected sha256 (the release manifest has one per "
+                        "file); a mismatch fails without writing")
+
+
 def build_parser(spec=None):
     spec = load_spec() if spec is None else spec
     ops = operations(spec)
     common = common_options()
     root = Parser(prog=PROG, description="BuildingActivity API v1 from the command line. "
                   "JSON on stdout, JSON errors on stderr; see docs/cli.md.")
-    root.add_argument("--version", action="version",
-                      version=f"{PROG} (spec {spec.get('info', {}).get('version', '?')})")
+    root.add_argument("--version", dest="show_version", action="store_true",
+                      help="print the package version and the bundled API spec version")
+    root.set_defaults(spec_version=spec.get("info", {}).get("version", "?"))
     top = root.add_subparsers(dest="cmd", metavar="COMMAND")
     groups = {(): top}
     for words in sorted(ops):
@@ -410,7 +480,11 @@ def build_parser(spec=None):
         leaf = groups[words[:-1]].add_parser(words[-1], parents=[common], help=op.summary,
                                              description=(op.description or op.summary))
         leaf.set_defaults(op=op)
-        add_op_arguments(leaf, op)
+        if words == ("exports", "get"):
+            _exports_get_arguments(leaf)
+            leaf.set_defaults(run=run_exports_get)
+        else:
+            add_op_arguments(leaf, op)
     _add_extra(top, groups, common, ops, spec)
     return root
 
@@ -457,6 +531,27 @@ def _add_extra(top, groups, common, ops, spec):
         add_op_arguments(t, changes)
     t.set_defaults(run=run_changes_tail, changes_op=changes)
 
+    # the two write routes: hand-written next to the generated reads
+    wh = _subparsers(top, groups, "webhooks", "webhooks commands")
+    wc = wh.add_parser("create", parents=[common], help="subscribe a URL to the change feed")
+    wc.add_argument("--url", required=True, help="https URL that receives POSTs")
+    wc.add_argument("--filter", help="JSON object with the change feed's filters, e.g. "
+                     "'{\"geo_id\": \"CA\", \"tags\": [\"solar\"]}'")
+    wc.add_argument("--since", help="start after this cursor or ISO time (default: from now)")
+    wc.set_defaults(run=run_webhooks_create)
+    wd = wh.add_parser("delete", parents=[common], help="deactivate a webhook (its deliveries "
+                       "stop; the webhook and its log stay readable)")
+    wd.add_argument("webhook_id", metavar="ID", help="whk_... from `webhooks list`")
+    wd.set_defaults(run=run_webhooks_delete)
+
+
+def _subparsers(top, groups, word, help):
+    """The existing command group `word`, or a new top-level one."""
+    if (word,) not in groups:
+        g = top.add_parser(word, help=help)
+        groups[(word,)] = g.add_subparsers(dest=f"{word}_cmd", metavar="COMMAND", required=True)
+    return groups[(word,)]
+
 
 # ---- running ---------------------------------------------------------------------------------
 
@@ -502,15 +597,19 @@ def _caps(args):
 
 
 def _page_size(op, args, remaining):
-    """The API `limit` for the next request, or None for the API default."""
+    """The API `limit` for the next request, or None for the API default.
+
+    The cap goes out as the request's `limit`, so a --limit smaller than one API page
+    never asks for records it will then discard (whose cursor would skip them).
+    """
     lim = op.param("limit")
     if lim is None:
         return None
     api_max = int(lim.maximum) if lim.maximum else None
     if op.paginated:
-        size = args.page_size or (api_max if args.limit == "all" else None)
-        if remaining is not None:
-            size = min(size, remaining) if size else remaining
+        size = args.page_size or (api_max if args.limit == "all" else remaining)
+        if remaining is not None and size:
+            size = min(size, remaining)
     else:
         size = api_max if args.limit == "all" else remaining
     return min(size, api_max) if size and api_max else size
@@ -544,9 +643,13 @@ def execute(op, args, query, out=sys.stdout):
     session = _session()
     body = request(session, url, q, key, args)
     lk = _list_key(body)
-    if op.paginated and args.limit is not None and lk:
-        items = list(body[lk])[:total] if total else list(body[lk])
-        pages, nxt = 1, body.get("next_cursor")
+    if op.paginated and lk and (args.limit is not None or total is not None):
+        got = list(body[lk])
+        items = got[:total] if total else got
+        # A server that returns more than the `limit` we asked for leaves records out of
+        # this response, so its next_cursor would jump over them: hand back null instead.
+        cut = bool(total) and len(got) > total
+        pages, nxt = 1, None if cut else body.get("next_cursor")
         while nxt and (total is None or len(items) < total):
             cursor, remaining = nxt, None if total is None else total - len(items)
             q = {**query, "cursor": cursor}
@@ -555,8 +658,13 @@ def execute(op, args, query, out=sys.stdout):
                 q["limit"] = size
             page = request(session, url, q, key, args)
             got = page.get(lk) or []
-            items.extend(got[:remaining] if remaining else got)
-            pages, nxt = pages + 1, page.get("next_cursor")
+            pages += 1
+            if remaining is not None and len(got) > remaining:
+                items.extend(got[:remaining])
+                cut, nxt = True, None
+                break
+            items.extend(got)
+            nxt = page.get("next_cursor")
             # a narrow filter over a wide scan window can return an empty page and still
             # have more to scan (/v1/changes says so with has_more); a page that repeats
             # its own cursor ends the walk instead of looping
@@ -567,6 +675,8 @@ def execute(op, args, query, out=sys.stdout):
         if "size" in body:
             body["size"] = len(items)
         body["cli"] = {"pages": pages, "records": len(items)}
+        if cut:
+            body["cli"]["truncated"] = True
     _emit(body, args, out)
     return EXIT_OK
 
@@ -592,6 +702,7 @@ def run_schema(args, out=sys.stdout):
     raw = args.spec["paths"][op.path]["get"]
     _emit({"command": op.command, "method": op.method, "path": op.path,
            "summary": op.summary, "description": op.description,
+           "version": PACKAGE_VERSION, "spec_version": args.spec.get("info", {}).get("version"),
            "parameters": raw.get("parameters", []), "flags": {
                p.name: (p.flag if p.where == "query" else "positional") for p in op.params},
            "responses": sorted(raw.get("responses", {}))}, args, out)
@@ -641,6 +752,146 @@ def run_property(args, out=sys.stdout):
         raise CliError("give a property ID, --address, --apn with --county-fips, or --lat "
                        "with --lon")
     return execute(op, args, query, out)
+
+
+def _int_or_none(text):
+    try:
+        return int(str(text).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _export_target(args):
+    """(release, file, exp, sig) from --url, else the positionals plus --exp/--sig."""
+    exp, sig, release, file = args.exp, args.sig, args.release, args.file
+    if args.url:
+        u = urlsplit(args.url)
+        m = re.fullmatch(r"/v1/exports/([^/]+)/(.+)", u.path)
+        if m is None:
+            raise CliError(f"--url is not an /v1/exports/<release>/<file> download URL: "
+                           f"{args.url}")
+        release, file = unquote(m.group(1)), unquote(m.group(2))
+        query = parse_qs(u.query)
+        exp = exp if exp is not None else _int_or_none(query.get("exp", [None])[0])
+        sig = sig or query.get("sig", [None])[0]
+    if not release or not file:
+        raise CliError("exports get needs RELEASE FILE, or --url with the signed URL that "
+                       "`exports list` printed")
+    if exp is None or not sig:
+        raise CliError("exports get needs --exp EXP and --sig SIG, or --url with the signed URL "
+                       "that `exports list` printed")
+    return release, file, exp, sig
+
+
+def _write_dry_run(method, url, body, out):
+    payload = {"method": method, "url": url}
+    if body:
+        payload["body"] = body
+    print(json.dumps(payload, ensure_ascii=False), file=out)
+
+
+def run_exports_get(args, out=sys.stdout):
+    """Download one export file: stream it to --out and check the server's byte count.
+
+    A Parquet file is written to disk; `manifest.json` (or any JSON response) is printed
+    unless --out names a file.
+    """
+    import requests
+    if args.no_retry:
+        args.retries = 0
+    if args.limit is not None or args.max_records is not None or args.page_size is not None:
+        raise CliError("`exports get` downloads one file; --limit, --max-records and "
+                       "--page-size apply to list commands")
+    release, file, exp, sig = _export_target(args)
+    signed = urlsplit(args.url or "")
+    root = (f"{signed.scheme}://{signed.netloc}" if signed.scheme and signed.netloc
+            else base_url(args.base_url))
+    url = (root + "/v1/exports/" + quote(release, safe="") + "/" + quote(file, safe="/="))
+    params = {"exp": exp, "sig": sig}
+    if args.dry_run:
+        print(prepared_url(url, params), file=out)
+        return EXIT_OK
+    dest = args.out or os.path.basename(file)
+    if os.path.isdir(dest):
+        dest = os.path.join(dest, os.path.basename(file))
+    key = _need_key()
+    resp = request_stream(_session(), url, params, key, args)
+    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if "json" in ctype and not args.out and not args.sha256:
+        _emit(_json(resp, url), args, out)
+        return EXIT_OK
+    announced = _int_or_none(resp.headers.get("Content-Length"))
+    rows = _int_or_none(resp.headers.get("X-Export-Rows"))
+    want = (args.sha256 or resp.headers.get("X-Export-Sha256") or "").strip().lower() or None
+    parent = os.path.dirname(os.path.abspath(dest))
+    os.makedirs(parent, exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix=".buildingactivity-", dir=parent)
+    digest, written = hashlib.sha256(), 0
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for chunk in resp.iter_content(1024 * 1024):
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+        if announced is not None and written != announced:
+            raise CliError(f"download of {file} is {written:,} bytes, the server announced "
+                           f"{announced:,}; nothing was written", EXIT_SERVER,
+                           "checksum_mismatch", url=url, bytes=written)
+        got = digest.hexdigest()
+        if want and got != want:
+            raise CliError(f"sha256 of {file} is {got}, expected {want}; nothing was written",
+                           EXIT_SERVER, "checksum_mismatch", url=url, bytes=written)
+        os.replace(part, dest)
+    except requests.RequestException as exc:
+        raise CliError(f"{type(exc).__name__}: download of {file} stopped after {written:,} "
+                       f"bytes: {exc}", EXIT_SERVER, "network_error", url=url) from None
+    finally:
+        if os.path.exists(part):
+            os.unlink(part)
+    _emit({"path": os.path.abspath(dest), "bytes": written, "rows": rows, "sha256": got,
+           "content_type": ctype or None}, args, out)
+    return EXIT_OK
+
+
+def run_webhooks_create(args, out=sys.stdout):
+    """POST /v1/webhooks: subscribe a URL to the change feed."""
+    if args.no_retry:
+        args.retries = 0
+    body = {"url": args.url}
+    if args.filter:
+        try:
+            flt = json.loads(args.filter)
+        except ValueError as exc:
+            raise CliError(f"--filter is not JSON: {exc}") from None
+        if not isinstance(flt, dict):
+            raise CliError("--filter must be a JSON object, e.g. --filter '{\"geo_id\": \"CA\"}'")
+        body["filter"] = flt
+    if args.since:
+        body["since"] = args.since
+    url = base_url(args.base_url) + "/v1/webhooks"
+    if args.dry_run:
+        _write_dry_run("POST", url, body, out)
+        return EXIT_OK
+    key = _need_key()
+    _emit(write_request(_session(), "POST", url, key, args, body), args, out)
+    return EXIT_OK
+
+
+def run_webhooks_delete(args, out=sys.stdout):
+    """DELETE /v1/webhooks/{id}: deactivate a webhook."""
+    if args.no_retry:
+        args.retries = 0
+    wid = args.webhook_id
+    url = base_url(args.base_url) + "/v1/webhooks/" + quote(wid, safe=":")
+    if args.dry_run:
+        _write_dry_run("DELETE", url, None, out)
+        return EXIT_OK
+    key = _need_key()
+    body = write_request(_session(), "DELETE", url, key, args)
+    _emit(body or {"id": wid, "deleted": True}, args, out)
+    return EXIT_OK
 
 
 def run_changes_tail(args, out=sys.stdout):
@@ -693,6 +944,9 @@ def run(argv=None, out=None, err=None):
     try:
         parser = build_parser()
         args = parser.parse_args(argv)
+        if getattr(args, "show_version", False):
+            out.write(f"{PROG} {PACKAGE_VERSION} (API spec {args.spec_version})\n")
+            return EXIT_OK
         if getattr(args, "run", None):
             return args.run(args, out)
         if getattr(args, "op", None) is None:
