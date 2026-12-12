@@ -28,7 +28,7 @@ def test_search_permits_schema_matches_main():
     assert "all words" in q["description"]  # q keeps its compressed text
     limit = _prop("search_permits", "limit")
     assert limit["description"] == "Page size (1 to 200)."  # the route's own text
-    assert limit["maximum"] == 200 and limit["default"] == 50
+    assert limit["maximum"] == 200 and limit["default"] == 10  # metered rows: ten a page
     cursor = _prop("search_permits", "cursor")
     assert cursor["description"].startswith("Opaque keyset cursor")
 

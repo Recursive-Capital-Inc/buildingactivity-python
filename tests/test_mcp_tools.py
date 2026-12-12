@@ -318,7 +318,7 @@ def test_search_permits_sends_the_filters_and_returns_compact_rows():
     params = srv.calls[0][1]
     assert params == {"address_id": "adr_x", "tags": "solar,-pool", "status": "issued,finaled",
                       "include_count": "true", "cursor": "abc", "sort": "issued_desc",
-                      "limit": 50}
+                      "limit": 10}
     row = out["items"][0]
     assert row["id"].startswith("pmt_") and row["source_url"].startswith("https://")
     assert "provenance" not in row and "first_seen" not in row
@@ -358,9 +358,9 @@ def test_contractor_license_goes_to_lookup():
 
 @pytest.mark.parametrize("name", sorted(CALLS))
 def test_a_ten_row_page_stays_under_the_token_budget(name):
-    """Compaction, not a small default page, keeps an answer small: ten rows of every text
-    field at its worst case stay under the budget. The default page itself is the route's
-    own default (up to 500 on the change feed), which the caller narrows with limit."""
+    """The default page is ten rows (MCP_DEFAULT_ROWS): the API meters distinct records a
+    month, so a bigger default burns quota as well as context. Ten rows of every text field
+    at its worst case stay under the budget; the caller widens the page with limit."""
     srv = FixtureServer(pad_to=50)
     out, err = T.call_tool(name, CALLS[name], api(srv))
     assert not err, out
@@ -461,7 +461,7 @@ def test_signals_carry_stage_size_and_source_url():
                            api(srv))
     assert not err, out
     assert srv.calls[0][1] == {"geo_id": "cty_06037", "large_only": "true", "min_value": 1e6,
-                               "source": "ceqanet", "limit": 50}
+                               "source": "ceqanet", "limit": 10}
     row = out["items"][0]
     assert row["id"].startswith("sig_") and row["status"] == "approved"
     assert row["source_url"].startswith("https://")
@@ -489,7 +489,7 @@ def test_signals_pass_national_sources_through():
     args = {"geo_id": "WY", "source": ["wy_wogcc_apd", "national"]}
     out, err = T.call_tool("search_signals", args, api(srv))
     assert not err, out
-    assert srv.calls[0][1] == {"geo_id": "WY", "source": "wy_wogcc_apd,national", "limit": 50}
+    assert srv.calls[0][1] == {"geo_id": "WY", "source": "wy_wogcc_apd,national", "limit": 10}
     schema = next(t for t in T.list_tools() if t["name"] == "search_signals")
     assert "enum" not in schema["inputSchema"]["properties"]["source"]["items"]
 
@@ -500,7 +500,7 @@ def test_recent_changes_rows_and_resume_cursor():
                                               "since": "2026-10-15"}, api(srv))
     assert not err, out
     assert srv.calls[0][1] == {"geo_id": "cty_04013", "tags": "solar",
-                               "since": "2026-10-15", "limit": 100}
+                               "since": "2026-10-15", "limit": 10}
     row = out["items"][0]
     assert row["type"] == "created" and row["permit_id"].startswith("pmt_")
     assert row["source_url"].startswith("https://") and row["address"]

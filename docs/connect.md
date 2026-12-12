@@ -116,8 +116,8 @@ uvx --from 'buildingactivity[mcp]' buildingactivity-mcp      # with BUILDINGACTI
 `permit_history`, `search_contractors`, `get_contractor`, `geo_lookup`, `metrics`,
 `coverage`, `search_projects`, `get_project`, `search_decisions`, `get_decision`,
 `search_signals`, `get_signal`, `recent_changes`, `list_tags` and `my_usage`. Answers are
-compact (the page is the API route's own default, 10 to 100 rows, unless the assistant
-asks for more), and each tool call reports the records it used. Ask "how many records do
+compact (the page is 10 rows unless the assistant asks for more; the API meters distinct
+records a month), and each tool call reports the records it used. Ask "how many records do
 I have left?" to see your plan through `my_usage`.
 
 ## Command line

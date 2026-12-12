@@ -499,11 +499,11 @@ def get_property(api, a):
     if a.get("lat") is not None:
         if a.get("lon") is None:
             raise ToolError("validation_error", "lon is required with lat", "lon")
-        params = _limit("get_property", p.wire(a, route="/v1/properties/near"), 20)
+        params = _limit("get_property", p.wire(a, route="/v1/properties/near"))
         r = _fetch(api, "/v1/properties/near", params)
         return _page(r, [property_row(x) for x in r.body.get("items") or []],
                      resolution=r.body.get("resolution"))
-    params = _limit("get_property", p.wire(a, route="/v1/properties/lookup"), 10)
+    params = _limit("get_property", p.wire(a, route="/v1/properties/lookup"))
     r = _fetch(api, "/v1/properties/lookup", params)
     return _page(r, [property_row(x) for x in r.body.get("items") or []],
                  resolution=r.body.get("resolution"), match=r.body.get("match_quality"))

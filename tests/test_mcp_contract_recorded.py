@@ -145,7 +145,7 @@ def test_geo_id_text_names_only_what_its_route_accepts():
 
 def test_search_permits_limit_bounds():
     p = _schema("search_permits")["properties"]["limit"]
-    assert p["minimum"] == 1 and p["maximum"] == 200 and p["default"] == 50
+    assert p["minimum"] == 1 and p["maximum"] == 200 and p["default"] == 10
 
 
 def test_every_string_property_has_a_description_and_no_san_rafael():
