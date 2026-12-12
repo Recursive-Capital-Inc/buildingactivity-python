@@ -33,8 +33,11 @@ per caller. It is stateless (no MCP sessions kept), so it scales by adding repli
 - The API sees every MCP call as coming from the MCP container's address. Limits must be
   keyed by API key (they are: v1 meters per key), not by client IP; any per-IP limit on
   the API must exempt the MCP container.
-- `GET /healthz` answers `{"ok": true, "version": ...}` without a key; use it for the
-  compose healthcheck and uptime monitoring. `POST /mcp` without a key is 401.
+- `GET /healthz` answers `{"ok": true, "version": ...}` without a key, where `version` is
+  the installed package version (the release tag the image was built from); use it for the
+  compose healthcheck and uptime monitoring, and to confirm a deploy moved. `POST /mcp`
+  without a key is 401; every path outside `/mcp` and `/healthz` is a 404, including
+  `/.well-known/oauth-*`.
 - DNS: an A/AAAA (or CNAME) record for `mcp.buildingactivity.com` to the production host.
 
 ## Usage events
@@ -50,7 +53,7 @@ ISO 8601 with milliseconds. A write error logs one warning and never fails a too
 {"ts":"2026-10-28T20:41:07.456Z","event":"tool_call","key_ref":"3f1c0a9d2b7e4c18","key_via":"path",
  "tool":"search_permits","outcome":"ok","status":null,"latency_ms":182.4,"records_charged":10,
  "args":{"address_id":24,"limit":null},"client_name":"claude-ai","client_version":"0.1.0",
- "user_agent":"...","protocol_version":"2025-06-18","server_version":"0.1.0"}
+ "user_agent":"...","protocol_version":"2025-06-18","server_version":"0.1.1"}
 ```
 
 What an event holds:
@@ -86,6 +89,8 @@ reach only the container log, which is lost on every recreate.
 ```
 docker compose -f deploy/compose.mcp.yml up --build -d
 curl -s http://127.0.0.1:8765/healthz
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://127.0.0.1:8765/.well-known/oauth-protected-resource      # 404, no OAuth
 curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Host: mcp.buildingactivity.com' \
   -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8765/mcp      # 401
 ```

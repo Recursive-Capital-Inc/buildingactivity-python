@@ -10,11 +10,27 @@ to give the server your key:
 
 | Your client can... | Use |
 |---|---|
-| send a request header (Cursor, Claude Code, VS Code, Claude connectors with request headers) | URL `https://mcp.buildingactivity.com/mcp` and header `X-API-Key: <your key>` |
-| only take a URL (ChatGPT, most Claude connectors) | URL `https://mcp.buildingactivity.com/mcp/<your key>` with no authentication |
+| only take a URL (Claude.ai and ChatGPT custom connectors) | URL `https://mcp.buildingactivity.com/mcp/<your key>`, authentication **No authentication** |
+| send a request header (Cursor, Claude Code, VS Code, Claude connectors with a **Request headers** section) | URL `https://mcp.buildingactivity.com/mcp` and header `X-API-Key: <your key>` |
 
-A URL with your key in it is a password: do not share it, paste it in a public place or
-screenshot it. If it leaks, rotate the key in your account and update the connector.
+Start with the URL form if you are unsure: it works in every connector, including the ones
+that cannot send headers. A URL with your key in it is a password: do not share it, paste it
+in a public place or screenshot it. If it leaks, rotate the key in your account and update
+the connector.
+
+## If the connector will not connect
+
+The server does not use OAuth. There is no sign-in flow to complete: `/.well-known/oauth-*`
+answers 404 on purpose, and the plain `/mcp` URL answers 401 without a key. A connector that
+insists on OAuth discovery, or whose dialog has no **Request headers** section, must be
+given:
+
+```
+https://mcp.buildingactivity.com/mcp/<your key>
+```
+
+with authentication set to **No authentication**. If the connector shows a generic failure
+after trying to sign in, that is the fix — not a service outage.
 
 ## Claude (claude.ai and Claude Desktop)
 
@@ -22,9 +38,10 @@ screenshot it. If it leaks, rotate the key in your account and update the connec
    Enterprise plans an Owner adds it under **Organization settings > Connectors**, then
    members connect it under **Settings > Connectors**.)
 2. Name: `BuildingActivity`.
-3. Server URL: if your dialog has a **Request headers** section, enter
-   `https://mcp.buildingactivity.com/mcp`, choose **No sign-in**, and add the header
-   `x-api-key` with your key. Otherwise enter `https://mcp.buildingactivity.com/mcp/<your key>`.
+3. Server URL: `https://mcp.buildingactivity.com/mcp/<your key>`, with authentication
+   **No authentication**. If the dialog has a **Request headers** section and you would
+   rather keep the key out of the URL, enter `https://mcp.buildingactivity.com/mcp`
+   instead, choose **No sign-in**, and add the header `x-api-key` with your key.
 4. Leave the OAuth fields empty and click **Add**.
 5. In a chat, turn the connector on from the tools menu and ask, for example: "Solar
    permits issued in Marin County last month, with links."

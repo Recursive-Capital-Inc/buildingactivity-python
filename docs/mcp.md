@@ -20,20 +20,24 @@ buildingactivity-mcp --transport http --port 8765     # streamable HTTP at http:
 ```
 
 Or skip the install: `uvx --from 'buildingactivity[mcp]' buildingactivity-mcp`. The hosted
-server at `https://mcp.buildingactivity.com/mcp` runs the same code; client setup is in
-[connect.md](connect.md).
+server runs the same code. In Claude.ai or ChatGPT, connect it as a custom connector with
+`https://mcp.buildingactivity.com/mcp/<your key>` and authentication **No authentication**;
+clients that can send a header use `https://mcp.buildingactivity.com/mcp` with
+`X-API-Key: <key>` (or `Authorization: Bearer`) instead. Full client setup, including what
+to do when a connector insists on OAuth discovery, is in [connect.md](connect.md).
 
 ### Keys
 
 - stdio: the key comes from `BUILDINGACTIVITY_API_KEY`. With no key set, every tool
   answers `auth_error` without calling the API.
-- streamable HTTP: each caller sends its own key as `X-API-Key: <key>` or
-  `Authorization: Bearer <key>`, or in the URL as `/mcp/<key>` for clients that can only be
-  given a URL. The server forwards that key, so metering and limits apply per caller. A
-  request without a key gets 401 before reaching MCP. For a single-user local setup,
-  `--use-env-key` lets keyless requests use `BUILDINGACTIVITY_API_KEY` instead. The server
-  binds 127.0.0.1 by default (with the SDK's DNS rebinding protection); `--allowed-host`
-  names the public host when it runs behind a proxy.
+- streamable HTTP: clients that can only be given a URL (Claude.ai and ChatGPT custom
+  connectors) put the key in the path, `/mcp/<key>`; clients that can send a header use
+  `X-API-Key: <key>` or `Authorization: Bearer <key>`. The server forwards that key, so
+  metering and limits apply per caller. A request to `/mcp` without a key gets 401 before
+  reaching MCP. For a single-user local setup, `--use-env-key` lets keyless requests use
+  `BUILDINGACTIVITY_API_KEY` instead. The server binds 127.0.0.1 by default (with the SDK's
+  DNS rebinding protection); `--allowed-host` names the public host when it runs behind a
+  proxy.
 - Keys never appear in a log line or a tool answer, and the HTTP access log is off (a key
   can be in the path). Each tool call and each `initialize` writes one JSON usage event
   (stderr, and a daily JSONL file on the hosted service): a sha256 reference to the key
@@ -123,7 +127,8 @@ characters 35 to 3,942 tokens (`search_signals` the largest), all under the 4,00
   `Api` (base URL, key, any requests-style session).
 - `src/buildingactivity/mcp/server.py`: the SDK adapter (`build_server`, `http_app`,
   `main`): stdio, and stateless streamable HTTP with JSON responses, the key check, the
-  `/mcp/<key>` path form and `/healthz`.
+  `/mcp/<key>` path form, `/healthz`, and the 404 route table (`/.well-known/oauth-*`
+  included, so connectors stop OAuth discovery).
 - New tool: one `@tool` function calling a `/v1` route through `_fetch`, a compact row
   function, and entries in `CALLS`, `PATHS` and `ROUTES_OF` in the tests. The schema,
   fixture-server, budget and spec tests then cover it, including that every tool argument
