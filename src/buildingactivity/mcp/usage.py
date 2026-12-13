@@ -22,6 +22,8 @@ from collections import OrderedDict
 ENV_DIR = "BUILDINGACTIVITY_MCP_USAGE_DIR"
 ENV_KEEP_DAYS = "BUILDINGACTIVITY_MCP_USAGE_KEEP_DAYS"
 DEFAULT_KEEP_DAYS = 400
+CLIENT_VALUE_MAX = 100  # characters kept of a client name or version, cached for the headers
+EVENT_VALUE_MAX = 64  # ... and in a usage event
 FILE_RX = re.compile(r"^usage-(\d{4}-\d{2}-\d{2})\.jsonl$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 OTHER_ARGS = "_other"
@@ -71,7 +73,7 @@ class ClientCache:
     """Bounded LRU: (key_ref, user agent) -> (client name, version) last seen at initialize.
     The server is stateless, so a tools/call carries no clientInfo; this joins it back."""
 
-    def __init__(self, size=4096, ttl=24 * 3600, clock=time.monotonic):
+    def __init__(self, size=10_000, ttl=24 * 3600, clock=time.monotonic):
         self.size, self.ttl, self.clock = size, ttl, clock
         self._d = OrderedDict()
         self._lock = threading.Lock()
@@ -125,24 +127,33 @@ class UsageSink:
 
     # events -------------------------------------------------------------------------
 
+    def client_identity(self, key, user_agent):
+        """(name, version) from the last initialize with this key and user agent, cleaned
+        as the events are; (None, None) when unknown. The tool_call event and the
+        X-BA-Client request headers read the same entry, so they cannot disagree."""
+        return self.clients.get(key_ref(key), clean(user_agent, 120))
+
     def tool_call(self, *, key, key_via, tool, outcome, status, latency_ms, records_charged,
                   args, user_agent, protocol_version, server_version):
         ref, ua = key_ref(key), clean(user_agent, 120)
-        name, version = self.clients.get(ref, ua)
+        name, version = self.client_identity(key, user_agent)
         self.emit({"event": "tool_call", "key_ref": ref, "key_via": key_via, "tool": tool,
                    "outcome": outcome, "status": status, "latency_ms": latency_ms,
-                   "records_charged": records_charged, "args": args, "client_name": name,
-                   "client_version": version, "user_agent": ua,
+                   "records_charged": records_charged, "args": args,
+                   "client_name": clean(name, EVENT_VALUE_MAX),
+                   "client_version": clean(version, EVENT_VALUE_MAX), "user_agent": ua,
                    "protocol_version": clean(protocol_version, 32),
                    "server_version": server_version})
 
     def initialize(self, *, key, key_via, client_name, client_version, protocol_version,
                    user_agent):
         ref, ua = key_ref(key), clean(user_agent, 120)
-        name, version = clean(client_name, 64), clean(client_version, 64)
+        name, version = clean(client_name, CLIENT_VALUE_MAX), clean(client_version,
+                                                                    CLIENT_VALUE_MAX)
         self.clients.put(ref, ua, name, version)
         self.emit({"event": "initialize", "key_ref": ref, "key_via": key_via,
-                   "client_name": name, "client_version": version,
+                   "client_name": clean(name, EVENT_VALUE_MAX),
+                   "client_version": clean(version, EVENT_VALUE_MAX),
                    "protocol_version": clean(protocol_version, 32), "user_agent": ua})
 
     def emit(self, event):

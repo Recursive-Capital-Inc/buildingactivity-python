@@ -68,7 +68,8 @@ What an event holds:
   booleans and null). Names outside the tool's schema are only counted, as `_other`.
 - `client_name`, `client_version`: from the last `initialize` with the same key and user
   agent within 24 hours (the server is stateless, so a tool call carries no client info;
-  an in-memory LRU of 4,096 entries joins them). `null` when unknown.
+  an in-memory LRU of 10,000 entries joins them). `null` when unknown. The same entry is
+  sent to the API as `X-BA-Client-Name` / `X-BA-Client-Version` (docs/mcp.md).
 - `user_agent` (first 120 characters), `protocol_version` (`MCP-Protocol-Version` header),
   `server_version`.
 
