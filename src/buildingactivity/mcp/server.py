@@ -14,7 +14,9 @@ paths are never logged. GET /healthz answers 200 without a key. Every other path
 connector must use the `/mcp/<key>` URL with no authentication instead of discovery.
 Each tool call and each `initialize` leaves one usage event
 (usage.py: sha256 key ref, tool, outcome, latency, argument names and sizes, client name and
-version; never the key or an argument value). Needs the optional extra:
+version; never the key or an argument value). Each API request also names the MCP client:
+`X-BA-Client: mcp` always, plus `X-BA-Client-Name`/`X-BA-Client-Version` when an
+`initialize` gave them (docs/mcp.md). Needs the optional extra:
 pip install 'buildingactivity[mcp]'.
 """
 import argparse
@@ -103,6 +105,15 @@ def _headers(ctx):
     return getattr(req, "headers", None)
 
 
+def _client_identity(usage, key, headers):
+    """(name, version) of the MCP client that initialized with this key and user agent;
+    (None, None) when no initialize was seen (a stdio server sees none) or there is no
+    usage sink to remember one. Never the key, never an argument."""
+    if usage is None:
+        return None, None
+    return usage.client_identity(key, (headers or {}).get("user-agent"))
+
+
 def _tool_args(name):
     t = T.TOOLS.get(name)
     return set((t.schema or {}).get("properties") or {}) if t else set()
@@ -120,6 +131,9 @@ def build_server(api=None, *, http=False, use_env_key=False, usage=None):
                          "'buildingactivity[mcp]'") from exc
     api = api or T.Api()
     usage = usage or U.UsageSink.from_env()
+    # Every request this server makes says it came through MCP; a tool call adds the
+    # client's name and version (on_call_tool). A plain SDK caller sends neither header.
+    api = api.with_client(None, None)
 
     async def on_list_tools(ctx, params):
         ro = types.ToolAnnotations(read_only_hint=True, open_world_hint=True,
@@ -141,6 +155,7 @@ def build_server(api=None, *, http=False, use_env_key=False, usage=None):
                 key, via = hkey, key_via(headers)
             elif not use_env_key:
                 key, via = None, None
+            client = client.with_client(*_client_identity(usage, key, headers))
         args = dict(params.arguments or {})
         t0 = time.monotonic()
         try:

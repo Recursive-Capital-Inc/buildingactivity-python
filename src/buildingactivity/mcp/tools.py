@@ -32,6 +32,7 @@ from urllib.parse import quote
 
 from buildingactivity.mcp import schemas
 from buildingactivity.mcp.schemas import Params
+from buildingactivity.mcp.usage import CLIENT_VALUE_MAX
 
 ENV_URL = "BUILDINGACTIVITY_API_URL"
 ENV_KEY = "BUILDINGACTIVITY_API_KEY"
@@ -43,6 +44,11 @@ FIELD_MAX = 80  # characters kept of any other text field (IDs and URLs are kept
 SIGNAL_ROW_TEXT_MAX = 100  # search_signals descriptions only: 160 chars overflow the budget
 METRIC_ROWS = 36  # rows of one metrics answer unless the caller passes limit
 TIMEOUT = 30.0
+# Client identity, sent only by the MCP server (server.py): which MCP client a request came
+# through. The plain SDK sends none of these.
+CLIENT_HEADER = "X-BA-Client"
+CLIENT_NAME_HEADER = "X-BA-Client-Name"
+CLIENT_VERSION_HEADER = "X-BA-Client-Version"
 
 _SPEC = schemas.spec()
 PERMIT_SORTS = schemas.enum(_SPEC, "/v1/permits/search", "sort")
@@ -83,6 +89,28 @@ KIND_TEXT = ("site: one place; policy: ordinance, moratorium, code/zoning change
 
 # ---- HTTP ------------------------------------------------------------------------------
 
+def _client_value(value):
+    """A client-supplied string as a header value: printable ASCII only, control characters
+    removed, at most CLIENT_VALUE_MAX characters; None when nothing is left. Printable
+    ASCII also keeps the value encodable by any HTTP stack (requests wants latin-1)."""
+    if value is None:
+        return None
+    s = "".join(ch for ch in str(value) if " " <= ch <= "~")[:CLIENT_VALUE_MAX].strip()
+    return s or None
+
+
+def client_headers(name=None, version=None):
+    """The X-BA-Client headers: the kind always, the client's name and version only when it
+    gave them at initialize. Nothing else can reach them: the values are the cleaned
+    clientInfo strings, never the key or an argument."""
+    out = {CLIENT_HEADER: "mcp"}
+    if (n := _client_value(name)):
+        out[CLIENT_NAME_HEADER] = n
+    if (v := _client_value(version)):
+        out[CLIENT_VERSION_HEADER] = v
+    return out
+
+
 @dataclass
 class Reply:
     status: int
@@ -95,13 +123,19 @@ class Reply:
 class Api:
     """GETs against one API base URL with one key. `session` is anything with a
     requests-style `get(url, params=, headers=, timeout=)` (requests.Session, a
-    starlette TestClient). The key is sent as X-API-Key and never logged or returned."""
+    starlette TestClient). The key is sent as X-API-Key and never logged or returned.
 
-    def __init__(self, base_url=None, key=None, session=None, timeout=TIMEOUT):
+    `mcp_client`, when set, is the (name, version) to name in the X-BA-Client headers
+    (`client_headers`): the MCP server sets it, every other caller leaves it None and
+    sends no such header."""
+
+    def __init__(self, base_url=None, key=None, session=None, timeout=TIMEOUT,
+                 mcp_client=None):
         self.base_url = (base_url or os.environ.get(ENV_URL) or DEFAULT_URL).rstrip("/")
         self._key = key if key is not None else os.environ.get(ENV_KEY)
         self._session = session
         self.timeout = timeout
+        self.mcp_client = mcp_client
 
     def __repr__(self):
         return f"Api(base_url={self.base_url!r}, key={'set' if self._key else 'unset'})"
@@ -111,7 +145,12 @@ class Api:
         return bool(self._key)
 
     def with_key(self, key):
-        return Api(self.base_url, key, self._session, self.timeout)
+        return Api(self.base_url, key, self._session, self.timeout, self.mcp_client)
+
+    def with_client(self, name=None, version=None):
+        """A copy that names this MCP client on every request; (None, None) names the kind
+        only. For the MCP server, never for a plain SDK caller."""
+        return Api(self.base_url, self._key, self._session, self.timeout, (name, version))
 
     def _http(self):
         if self._session is None:
@@ -122,11 +161,12 @@ class Api:
 
     def get(self, path, params=None):
         query = {k: _wire(v) for k, v in (params or {}).items() if v is not None and v != []}
+        headers = {"X-API-Key": self._key or "", "Accept": "application/json"}
+        if self.mcp_client is not None:
+            headers.update(client_headers(*self.mcp_client))
         try:
             resp = self._http().get(self.base_url + path, params=query,
-                                    headers={"X-API-Key": self._key or "",
-                                             "Accept": "application/json"},
-                                    timeout=self.timeout)
+                                    headers=headers, timeout=self.timeout)
         except Exception as exc:  # noqa: BLE001 - any transport failure is one error type
             raise ToolError("unavailable", f"cannot reach the API at {self.base_url}: "
                             f"{type(exc).__name__}") from None

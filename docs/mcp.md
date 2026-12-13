@@ -47,6 +47,13 @@ to do when a connector insists on OAuth discovery, is in [connect.md](connect.md
   (never the key), tool name, outcome, latency, records charged, argument names and sizes
   (never values) and the MCP client's name and version. See docs/hosted.md, "Usage events".
 
+Every request the server makes to the API also names the MCP client: `X-BA-Client: mcp`
+always, and `X-BA-Client-Name` / `X-BA-Client-Version` from the `clientInfo` an
+`initialize` gave, when it gave them (printable ASCII with control characters removed, at
+most 100 characters each; the key and the arguments never go in a header). A tool call with
+no `initialize` seen sends only `X-BA-Client: mcp`; a plain Python SDK caller sends none of
+them.
+
 ## Answers
 
 Every tool answers one JSON object (MCP text content):
