@@ -14,6 +14,10 @@ services:
       # The API as the MCP container reaches it. In prod: the API service, e.g. http://api:8451
       BUILDINGACTIVITY_API_URL: ${MCP_API_URL:-https://api.buildingactivity.com}
       BUILDINGACTIVITY_MCP_ALLOWED_HOSTS: mcp.buildingactivity.com
+      # The OAuth resource side (docs/mcp.md): the resource URL the RFC 9728 metadata names
+      # and the app that issues tokens. These are the defaults; set them for a staging host.
+      BUILDINGACTIVITY_MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-https://mcp.buildingactivity.com/mcp}
+      BUILDINGACTIVITY_MCP_AUTHORIZATION_SERVER: ${MCP_AUTHORIZATION_SERVER:-https://app.buildingactivity.com}
       # Trust X-Forwarded-* only from the reverse proxy on the compose network.
       FORWARDED_ALLOW_IPS: "*"
       # Durable per-call usage events (docs/hosted.md, "Usage events"): usage-YYYY-MM-DD.jsonl,

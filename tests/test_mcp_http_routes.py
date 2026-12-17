@@ -1,10 +1,12 @@
 """The hosted HTTP surface: route table, OAuth discovery, and build identity.
 
 Claude.ai and ChatGPT custom connectors that cannot send a request header reach the server
-at `/mcp/<key>`. A plain `/mcp` without a key is a 401 with a bearer challenge, and every
-path outside `/mcp` is a 404: `/.well-known/oauth-*` says there is no OAuth instead of
-letting the connector run discovery it can never finish (audit MCP-3, MCP-12). `/healthz`
-and `serverInfo.version` name the installed package version, not a hardcoded string.
+at `/mcp/<key>`. A plain `/mcp` without a credential is a 401 with the RFC 9728 challenge
+(`WWW-Authenticate: Bearer resource_metadata=...`), and the two `oauth-protected-resource`
+paths serve the resource metadata. Every other path outside `/mcp` is a 404, including the
+authorization server's own `/.well-known/oauth-authorization-server` routes, which live on
+app.buildingactivity.com (audit MCP-3, MCP-12). `/healthz` and `serverInfo.version` name
+the installed package version, not a hardcoded string.
 """
 import importlib.metadata
 
@@ -15,12 +17,12 @@ pytest.importorskip("httpx")
 
 from starlette.testclient import TestClient
 
-from buildingactivity.mcp import server
+from buildingactivity.mcp import oauth, server
 from buildingactivity.mcp import tools as T
 
 KEY = "k-mcp-secret-123"
-CONNECT = "https://mcp.buildingactivity.com/mcp/<key>"
-OAUTH_404 = {"error": f"oauth not supported; use {CONNECT}"}
+CHALLENGE = 'Bearer resource_metadata="https://mcp.buildingactivity.com/.well-known/' \
+            'oauth-protected-resource/mcp"'
 HDR = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
        "MCP-Protocol-Version": "2025-06-18"}
 INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -33,17 +35,25 @@ def _client():
     return TestClient(app, base_url="http://127.0.0.1:8765")
 
 
-@pytest.mark.parametrize("path", [
-    "/.well-known/oauth-protected-resource",
-    "/.well-known/oauth-protected-resource/mcp",
-    "/.well-known/oauth-authorization-server",
-    "/.well-known/oauth-authorization-server/mcp",
-])
-def test_oauth_discovery_paths_are_plain_404_without_a_key(path):
+@pytest.mark.parametrize("path", ["/.well-known/oauth-protected-resource",
+                                  "/.well-known/oauth-protected-resource/mcp"])
+def test_the_protected_resource_metadata_is_served_without_a_key(path):
+    with _client() as c:
+        r = c.get(path)
+    assert r.status_code == 200, r.text
+    assert r.json() == oauth.Config().metadata()
+    assert r.json()["resource"] == "https://mcp.buildingactivity.com/mcp"
+    assert "authorization_servers" in r.text and "token_endpoint" not in r.text
+
+
+@pytest.mark.parametrize("path", ["/.well-known/oauth-authorization-server",
+                                  "/.well-known/oauth-authorization-server/mcp",
+                                  "/.well-known/openid-configuration"])
+def test_the_authorization_servers_own_routes_are_plain_404_body(path):
     with _client() as c:
         r = c.get(path)
     assert r.status_code == 404
-    assert r.json() == OAUTH_404
+    assert r.json() == {"error": "not found"}
     assert "www-authenticate" not in r.headers
     assert "authorization_server" not in r.text and "token_endpoint" not in r.text
 
@@ -58,12 +68,13 @@ def test_unknown_paths_are_404_not_401():
         assert c.post("/mcp/a/b", json=INIT, headers=HDR).status_code == 404
 
 
-def test_mcp_without_a_key_still_401_with_bearer_challenge():
+def test_mcp_without_a_credential_is_401_with_the_oauth_challenge():
     with _client() as c:
         r = c.post("/mcp", json=INIT, headers=HDR)
     assert r.status_code == 401
-    assert r.headers["www-authenticate"] == "Bearer"
+    assert r.headers["www-authenticate"] == CHALLENGE
     assert r.json()["error"]["type"] == "auth_error"
+    assert "OAuth" in r.json()["error"]["message"]
 
 
 def test_key_in_the_path_and_bearer_header_still_connect():
