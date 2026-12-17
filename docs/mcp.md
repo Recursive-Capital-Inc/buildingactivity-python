@@ -182,7 +182,9 @@ itself is 19 tools and about 7,600 tokens, most of it the route parameters.
   the `/mcp/<key>` path form, `/healthz`, and the 404 route table.
 - `src/buildingactivity/mcp/oauth.py`: the OAuth resource side: RFC 9728 metadata at both
   `/.well-known/oauth-protected-resource` paths, the 401 `WWW-Authenticate` challenge, the
-  401 for an API-refused credential inside a tool call, and CORS for the browser clients.
+  401 for an API-refused credential inside a tool call, CORS for the browser clients, and
+  OpenAI's apps domain token (`apps_challenge_token`, served by `server.py` at
+  `/.well-known/openai-apps-challenge`, 404 when unset).
 - `src/buildingactivity/mcp/schemas.py`: builds each tool's input schema from the bundled
   `cli/spec.json`. A tool declares the routes it calls as `Params(routes=...)`; every query
   parameter of those routes becomes a property (type, enum, bounds and description from the

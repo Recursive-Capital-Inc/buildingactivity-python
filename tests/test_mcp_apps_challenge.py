@@ -58,3 +58,21 @@ def test_the_file_is_read_and_an_unreadable_one_is_unset(monkeypatch, tmp_path):
 def test_other_well_known_paths_stay_404(monkeypatch):
     monkeypatch.setenv(oauth.ENV_APPS_CHALLENGE, "tok-123")
     assert _call(_app(), "/.well-known/oauth-authorization-server")[0] == 404
+
+
+def test_a_bom_file_serves_the_bare_token_and_a_non_utf8_file_is_unset(monkeypatch, tmp_path):
+    monkeypatch.delenv(oauth.ENV_APPS_CHALLENGE, raising=False)
+    f = tmp_path / "token"
+    f.write_bytes("\ufefftok-bom\r\n".encode("utf-8"))
+    monkeypatch.setenv(oauth.ENV_APPS_CHALLENGE_FILE, str(f))
+    assert _call(_app(), oauth.APPS_CHALLENGE_PATH)[2] == b"tok-bom"
+    f.write_bytes("tok".encode("utf-16"))
+    assert _call(_app(), oauth.APPS_CHALLENGE_PATH)[0] == 404
+
+
+def test_a_post_or_a_blank_value_is_404(monkeypatch):
+    monkeypatch.setenv(oauth.ENV_APPS_CHALLENGE, "tok-123")
+    assert _call(_app(), oauth.APPS_CHALLENGE_PATH, "POST")[0] != 200
+    monkeypatch.setenv(oauth.ENV_APPS_CHALLENGE, "   ")
+    monkeypatch.delenv(oauth.ENV_APPS_CHALLENGE_FILE, raising=False)
+    assert _call(_app(), oauth.APPS_CHALLENGE_PATH)[0] == 404

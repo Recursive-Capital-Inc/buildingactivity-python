@@ -85,9 +85,9 @@ def apps_challenge_token(env=None):
     if not path:
         return ""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             return fh.read().strip()
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 
