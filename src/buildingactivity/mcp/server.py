@@ -264,6 +264,18 @@ class RequireKey:
             # The OAuth metadata document is public: no key, served by ResourceApp.
             await self.app(scope, receive, send)
             return
+        if path.rstrip("/") == oauth.APPS_CHALLENGE_PATH and scope["method"] in ("GET", "HEAD"):
+            # OpenAI's apps directory checks the host serves its token as plain text.
+            token = oauth.apps_challenge_token()
+            if not token:
+                await _json(send, 404, NOT_FOUND)
+                return
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                                    (b"cache-control", b"no-store")]})
+            await send({"type": "http.response.body",
+                        "body": b"" if scope["method"] == "HEAD" else token.encode()})
+            return
         if path.startswith("/.well-known/"):
             # The authorization server's own routes are on another host. 404 (not 401)
             # is the answer that stops a client retrying discovery against this one.

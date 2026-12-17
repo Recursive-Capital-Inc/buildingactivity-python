@@ -18,6 +18,8 @@ services:
       # and the app that issues tokens. These are the defaults; set them for a staging host.
       BUILDINGACTIVITY_MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-https://mcp.buildingactivity.com/mcp}
       BUILDINGACTIVITY_MCP_AUTHORIZATION_SERVER: ${MCP_AUTHORIZATION_SERVER:-https://app.buildingactivity.com}
+      # OpenAI apps directory domain verification; unset = /.well-known/openai-apps-challenge is 404.
+      BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE: ${OPENAI_APPS_CHALLENGE:-}
       # Trust X-Forwarded-* only from the reverse proxy on the compose network.
       FORWARDED_ALLOW_IPS: "*"
       # Durable per-call usage events (docs/hosted.md, "Usage events"): usage-YYYY-MM-DD.jsonl,
