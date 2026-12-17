@@ -5,17 +5,31 @@
 
 A thin client of the HTTP API: every tool is a GET to /v1 (tools.py), so auth, metering
 and the v1 error shape are the API's own. stdio uses the key from
-BUILDINGACTIVITY_API_KEY. Streamable HTTP uses each caller's own key, from `X-API-Key`,
-`Authorization: Bearer <key>` or, for clients that cannot send headers (ChatGPT and
-Claude connectors without header support), the URL path `/mcp/<key>`. Requests without a
-key get 401 unless --use-env-key is given for a single-user local setup. Keys and request
-paths are never logged. GET /healthz answers 200 without a key. Every other path outside
-`/mcp` answers 404, including `/.well-known/oauth-*`: the server has no OAuth, so a
-connector must use the `/mcp/<key>` URL with no authentication instead of discovery.
+BUILDINGACTIVITY_API_KEY. Streamable HTTP uses each caller's own credential, from
+`X-API-Key`, `Authorization: Bearer <key>` or, for clients that cannot send headers
+(ChatGPT and Claude connectors without header support), the URL path `/mcp/<key>`.
+Requests without a credential get 401 unless --use-env-key is given for a single-user
+local setup. Keys and request paths are never logged. GET /healthz answers 200 without a
+key. Every other path outside `/mcp` answers 404, except the OAuth metadata paths below.
+
+On HTTP the host is also an OAuth protected resource (oauth.py). RFC 9728 metadata is
+served at `/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-protected-resource/mcp`; the document names
+https://mcp.buildingactivity.com/mcp as the resource and
+https://app.buildingactivity.com as its authorization server. A request with no
+credential, and a tool call the API refuses with 401 (an expired or revoked access
+token), answer 401 with `WWW-Authenticate: Bearer resource_metadata=...` so a connector
+signs in or refreshes. An OAuth access token is forwarded to the API exactly like a key,
+so metering, limits and key handling are unchanged. Browser clients (https://claude.ai,
+https://chatgpt.com, https://gemini.google.com) get CORS on the metadata, the endpoint
+and their preflight. The resource URL, authorization server and origins come from
+BUILDINGACTIVITY_MCP_RESOURCE_URL, BUILDINGACTIVITY_MCP_AUTHORIZATION_SERVER and
+BUILDINGACTIVITY_MCP_ALLOWED_ORIGINS.
+
 Each tool call and each `initialize` leaves one usage event
 (usage.py: sha256 key ref, tool, outcome, latency, argument names and sizes, client name and
-version; never the key or an argument value). Each API request also names the MCP client:
-`X-BA-Client: mcp` always, plus `X-BA-Client-Name`/`X-BA-Client-Version` when an
+version; never the key, a token or an argument value). Each API request also names the MCP
+client: `X-BA-Client: mcp` always, plus `X-BA-Client-Name`/`X-BA-Client-Version` when an
 `initialize` gave them (docs/mcp.md). Needs the optional extra:
 pip install 'buildingactivity[mcp]'.
 """
@@ -26,8 +40,12 @@ import os
 import sys
 import time
 
+from buildingactivity.mcp import oauth
 from buildingactivity.mcp import tools as T
 from buildingactivity.mcp import usage as U
+
+# One credential reader for both key and OAuth callers: X-API-Key, else a Bearer token.
+from buildingactivity.mcp.oauth import request_key
 
 NAME = "buildingactivity"
 INSTRUCTIONS = (
@@ -58,8 +76,6 @@ INIT_BODY_CAP = 64 * 1024
 log = logging.getLogger("buildingactivity.mcp")
 
 
-CONNECT_URL = "https://mcp.buildingactivity.com/mcp/<key>"
-OAUTH_UNSUPPORTED = {"error": f"oauth not supported; use {CONNECT_URL}"}
 NOT_FOUND = {"error": "not found"}
 
 
@@ -76,18 +92,6 @@ def _version():
         return version("buildingactivity")
     except Exception:  # noqa: BLE001 - not installed as a distribution (PYTHONPATH=src)
         return "unknown"
-
-
-def request_key(headers):
-    """The caller's key from X-API-Key or `Authorization: Bearer`, else None."""
-    if headers is None:
-        return None
-    key = headers.get("x-api-key")
-    if key:
-        return key.strip() or None
-    auth = headers.get("authorization") or ""
-    scheme, _, token = auth.partition(" ")
-    return token.strip() or None if scheme.lower() == "bearer" else None
 
 
 def key_via(headers):
@@ -119,6 +123,20 @@ def _tool_args(name):
     return set((t.schema or {}).get("properties") or {}) if t else set()
 
 
+def _mark_auth_error(ctx, payload):
+    """Flag this HTTP request so oauth.ResourceApp answers 401 + the challenge.
+
+    The flag lives on the ASGI scope, which the wrapper shares with the SDK's
+    request object, so a tool that hit an API 401 (expired OAuth access token,
+    revoked key) reaches the client as an auth failure it can act on.
+    """
+    scope = getattr(getattr(ctx, "request", None), "scope", None)
+    if isinstance(scope, dict):
+        scope.setdefault("state", {})[oauth.STATE_AUTH] = payload.get("error") or {
+            "type": "auth_error", "param": None,
+            "message": "the API refused this credential; send a valid key or sign in"}
+
+
 def build_server(api=None, *, http=False, use_env_key=False, usage=None):
     """The MCP Server. `http`: take each caller's key from its request headers. `usage`: the
     UsageSink for per-call events (default: from the environment)."""
@@ -136,11 +154,14 @@ def build_server(api=None, *, http=False, use_env_key=False, usage=None):
     api = api.with_client(None, None)
 
     async def on_list_tools(ctx, params):
-        ro = types.ToolAnnotations(read_only_hint=True, open_world_hint=True,
-                                   destructive_hint=False, idempotent_hint=True)
         return types.ListToolsResult(tools=[
-            types.Tool(name=t["name"], description=t["description"],
-                       input_schema=t["inputSchema"], annotations=ro)
+            types.Tool(name=t["name"], title=t["title"], description=t["description"],
+                       input_schema=t["inputSchema"],
+                       annotations=types.ToolAnnotations(
+                           read_only_hint=t["annotations"]["readOnlyHint"],
+                           destructive_hint=t["annotations"]["destructiveHint"],
+                           open_world_hint=t["annotations"]["openWorldHint"],
+                           idempotent_hint=t["annotations"]["idempotentHint"]))
             for t in T.list_tools()])
 
     async def on_call_tool(ctx, params):
@@ -168,6 +189,8 @@ def build_server(api=None, *, http=False, use_env_key=False, usage=None):
         _record(usage, headers, key, via, params.name, args, t0,
                 err["type"] if err else "ok", err and payload.get("status"),
                 payload.get("records_charged"))
+        if http and is_error and payload.get("status") == 401:
+            _mark_auth_error(ctx, payload)
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=T.to_text(payload))],
             is_error=is_error)
@@ -202,25 +225,32 @@ async def _json(send, status, body, extra=()):
 class RequireKey:
     """ASGI wrapper for the HTTP transport, and the whole public route table.
 
-    GET /healthz: 200, no key, with the installed package version. `/.well-known/*`: 404
-    with a pointer to the connect URL, so a client that failed a 401 does not retry OAuth
-    discovery against an authorization server that does not exist. `<path>/<key>`: the key
-    moves into an X-API-Key header and the path becomes `<path>` (for clients that can only
-    be given a URL). `<path>` without a key: 401 with a bearer challenge. Any other path:
+    GET /healthz: 200, no key, with the installed package version. The two RFC 9728
+    metadata paths pass through to the OAuth wrapper (oauth.ResourceApp) that serves the
+    document; any other `/.well-known/*` is a 404, because the authorization server is
+    another host. `<path>/<key>`: the key moves into an X-API-Key header and the path
+    becomes `<path>` (for clients that can only be given a URL). Everything under
+    `<path>` then passes through: oauth.ResourceApp answers a missing credential with 401
+    and the OAuth challenge (or lets a keyless request through under --use-env-key), and
+    the MCP app answers a request that carries a key or access token. Any other path:
     404. Nothing outside `/mcp` ever answers 401 or `WWW-Authenticate`.
     """
 
-    def __init__(self, app, path="/mcp", require=True, usage=None):
+    def __init__(self, app, path="/mcp", require=True, usage=None, config=None):
         self.app, self.path, self.require = app, path.rstrip("/"), require
         self.usage = usage
+        self.config = config or oauth.Config()
 
     async def _unauthorized(self, send):
+        # Only an unusable key in the path gets here (non-ASCII): the credential checks
+        # themselves live in oauth.ResourceApp, so the challenge has one implementation.
         await _json(send, 401, {"error": {
             "type": "auth_error", "param": None,
             "message": "send your BuildingActivity API key as X-API-Key, "
                        "Authorization: Bearer <key>, or in the URL as "
-                       f"{self.path}/<key>"}},
-                    [(b"www-authenticate", b"Bearer")])
+                       f"{self.path}/<key>, or connect with OAuth"}},
+                    [(b"www-authenticate", self.config.challenge().encode()),
+                     (b"cache-control", b"no-store")])
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -230,10 +260,14 @@ class RequireKey:
         if path == "/healthz":
             await _json(send, 200, {"ok": True, "version": _version()})
             return
+        if path.rstrip("/") in self.config.metadata_paths:
+            # The OAuth metadata document is public: no key, served by ResourceApp.
+            await self.app(scope, receive, send)
+            return
         if path.startswith("/.well-known/"):
-            # No OAuth here. 404 (not 401) is the MCP auth spec's answer and the one that
-            # stops Claude.ai/ChatGPT discovery; the body names the URL that does work.
-            await _json(send, 404, OAUTH_UNSUPPORTED)
+            # The authorization server's own routes are on another host. 404 (not 401)
+            # is the answer that stops a client retrying discovery against this one.
+            await _json(send, 404, NOT_FOUND)
             return
         if path == self.path or path == self.path + "/":
             key = ""
@@ -263,9 +297,6 @@ class RequireKey:
             scope = dict(scope, headers=kept)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers") or []}
-        if self.require and not request_key(headers):
-            await self._unauthorized(send)
-            return
         if (self.usage is not None and scope.get("method") == "POST"
                 and scope.get("path") == self.path and request_key(headers)):
             receive = await self._watch_initialize(headers, receive)
@@ -319,27 +350,47 @@ class RequireKey:
                                   user_agent=headers.get("user-agent"))
 
 
-def _security(host, allowed_hosts):
-    """DNS rebinding protection: the SDK's default for a loopback bind, or an explicit
-    list of public host names (the hosted service sets mcp.buildingactivity.com)."""
-    if not allowed_hosts:
+def _security(host, allowed_hosts, origins=()):
+    """DNS rebinding protection that admits the public host and the browser clients.
+
+    The SDK's default for a loopback bind admits only loopback, which would 403 a
+    cross-origin request from claude.ai to a host behind a proxy; the public host names
+    (the hosted service sets mcp.buildingactivity.com) and the configured browser origins
+    are added. A bind on all interfaces without host names keeps the SDK's default of no
+    protection.
+    """
+    if not allowed_hosts and host not in ("127.0.0.1", "localhost", "::1"):
         return None
     from mcp.server.transport_security import TransportSecuritySettings
 
-    hosts = [h for name in allowed_hosts for h in (name, name + ":*")]
-    origins = [o for name in allowed_hosts for o in (f"https://{name}", f"https://{name}:*")]
+    # The SDK's own loopback defaults, then the public host and the browser clients.
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    allowed = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    for name in allowed_hosts or ():
+        hosts += [h for h in (name, name + ":*") if h not in hosts]
+        allowed += [o for o in (f"https://{name}", f"https://{name}:*") if o not in allowed]
+    allowed += [o for o in sorted(origins) if o not in allowed]
     return TransportSecuritySettings(enable_dns_rebinding_protection=True,
-                                     allowed_hosts=hosts, allowed_origins=origins)
+                                     allowed_hosts=hosts, allowed_origins=allowed)
 
 
 def http_app(api=None, *, use_env_key=False, host="127.0.0.1", path="/mcp",
-             allowed_hosts=None, usage=None):
+             allowed_hosts=None, usage=None, config=None):
+    """The streamable HTTP app: keys and OAuth tokens, RFC 9728 metadata, CORS."""
     usage = usage or U.UsageSink.from_env()
+    config = config or oauth.Config()
     server = build_server(api, http=True, use_env_key=use_env_key, usage=usage)
     app = server.streamable_http_app(streamable_http_path=path, host=host,
                                      stateless_http=True, json_response=True,
-                                     transport_security=_security(host, allowed_hosts))
-    return RequireKey(app, path, require=not use_env_key, usage=usage)
+                                     transport_security=_security(host, allowed_hosts,
+                                                                  config.origins))
+    endpoint = path.rstrip("/")
+    app = oauth.ResourceApp(
+        app, config, require_key=not use_env_key,
+        auth_message=("send your BuildingActivity API key as X-API-Key, "
+                      "Authorization: Bearer <key>, or in the URL as "
+                      f"{endpoint}/<key>, or connect with OAuth"))
+    return RequireKey(app, path, require=not use_env_key, usage=usage, config=config)
 
 
 async def serve_stdio(api=None):
@@ -379,9 +430,12 @@ def main(argv=None):
 
     allowed = args.allowed_host or [h.strip() for h in
                                     os.environ.get(ENV_ALLOWED_HOSTS, "").split(",") if h.strip()]
+    config = oauth.Config()
+    log.info("mcp protected resource %s (authorization server %s)", config.resource,
+             config.authorization_server)
     # access_log off: a key sent in the URL path must never reach a log line
     uvicorn.run(http_app(api, use_env_key=args.use_env_key, host=args.host, path=args.path,
-                         allowed_hosts=allowed),
+                         allowed_hosts=allowed, config=config),
                 host=args.host, port=args.port, log_level="warning", access_log=False,
                 proxy_headers=True,
                 forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"))

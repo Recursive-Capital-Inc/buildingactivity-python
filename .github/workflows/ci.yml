@@ -49,8 +49,8 @@ jobs:
           names = {n for n in zipfile.ZipFile(whl).namelist() if not n.split("/")[0].endswith(".dist-info")}
           want = {"buildingactivity/" + p for p in (
               "__init__.py", "cli/__init__.py", "cli/__main__.py", "cli/main.py", "cli/specsync.py",
-              "cli/spec.json", "mcp/__init__.py", "mcp/__main__.py", "mcp/schemas.py",
-              "mcp/server.py", "mcp/tools.py", "mcp/usage.py")}
+              "cli/spec.json", "mcp/__init__.py", "mcp/__main__.py", "mcp/oauth.py",
+              "mcp/schemas.py", "mcp/server.py", "mcp/tools.py", "mcp/usage.py")}
           assert names == want, sorted(names ^ want)
           print(whl, "ok:", len(names), "files")
           EOF

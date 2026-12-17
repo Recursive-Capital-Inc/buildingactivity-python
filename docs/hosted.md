@@ -36,8 +36,10 @@ per caller. It is stateless (no MCP sessions kept), so it scales by adding repli
 - `GET /healthz` answers `{"ok": true, "version": ...}` without a key, where `version` is
   the installed package version (the release tag the image was built from); use it for the
   compose healthcheck and uptime monitoring, and to confirm a deploy moved. `POST /mcp`
-  without a key is 401; every path outside `/mcp` and `/healthz` is a 404, including
-  `/.well-known/oauth-*`.
+  without a credential is 401 with `WWW-Authenticate: Bearer resource_metadata=...`; the
+  two `/.well-known/oauth-protected-resource` paths serve the RFC 9728 document without a
+  key; every other path outside `/mcp` and `/healthz` is a 404 (the authorization server's
+  routes live on app.buildingactivity.com).
 - DNS: an A/AAAA (or CNAME) record for `mcp.buildingactivity.com` to the production host.
 
 ## Usage events
@@ -90,8 +92,9 @@ reach only the container log, which is lost on every recreate.
 ```
 docker compose -f deploy/compose.mcp.yml up --build -d
 curl -s http://127.0.0.1:8765/healthz
-curl -s -o /dev/null -w '%{http_code}\n' \
-  http://127.0.0.1:8765/.well-known/oauth-protected-resource      # 404, no OAuth
+curl -s http://127.0.0.1:8765/.well-known/oauth-protected-resource/mcp   # RFC 9728 JSON
+curl -s -D- -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:8765/mcp | grep -i www-authenticate   # 401 + resource_metadata
 curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Host: mcp.buildingactivity.com' \
   -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8765/mcp      # 401
 ```
@@ -101,7 +104,7 @@ With a real key, an MCP `initialize` then `tools/call my_usage` through
 
 ## Later
 
-- OAuth 2.1 sign-in (so Claude and ChatGPT users connect with their BuildingActivity
-  account instead of a key in the URL, and the connector can be listed in their
-  directories) needs an authorization server on the account side; the MCP SDK's
-  `auth` settings take a token verifier for it.
+- Directory listings (Claude Connectors Directory, ChatGPT apps): the tools already carry
+  titles and read-only annotations, and the host serves RFC 9728 metadata plus the OAuth
+  challenge, so a listing review has what it asks for. OAuth sign-in itself is served by
+  the app (app.buildingactivity.com) and validated by the API, not by this service.

@@ -17,7 +17,10 @@ plus `status`, `request_id`, `records_charged: 0` and, on a 429, `retry_after` a
 
 Tool input schemas are not written here: each tool declares the /v1 routes it calls and
 `mcp/schemas.py` builds the parameters from the bundled OpenAPI spec, so a parameter the
-API gains appears without a code change (see `drift()`).
+API gains appears without a code change (see `drift()`). Every tool carries a Title Case
+`title` and read-only annotations (readOnlyHint true, destructiveHint false,
+openWorldHint false, idempotentHint true) for the Claude Connectors Directory and the
+ChatGPT app review.
 
 This module has no MCP SDK dependency: server.py adapts it to the SDK's transports, and
 tests drive call_tool() directly.
@@ -446,9 +449,22 @@ def _one(r, row, **extra):
 
 # ---- tools -----------------------------------------------------------------------------
 
+# Every tool is one read of the API: nothing here writes, deletes or reaches beyond the
+# BuildingActivity dataset, so the same annotations hold for all of them (Claude
+# Connectors Directory and ChatGPT app review fields).
+READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False,
+                         "openWorldHint": False, "idempotentHint": True}
+
+# Title Case names for the connectors directory; a tool not listed takes its name.
+TITLES = {"geo_lookup": "Look Up Area", "metrics": "Permit Metrics",
+          "coverage": "Data Coverage", "list_tags": "List Work Tags",
+          "recent_changes": "Recent Changes", "my_usage": "My Usage"}
+
+
 @dataclass
 class Tool:
     name: str
+    title: str
     description: str
     params: Params
     run: Callable[[Api, dict], dict] = field(repr=False)
@@ -459,6 +475,11 @@ class Tool:
     @property
     def schema(self):
         return self.schema_for()
+
+    @property
+    def annotations(self):
+        """A fresh copy, so a caller cannot edit the shared default."""
+        return dict(READ_ONLY_ANNOTATIONS)
 
 
 TOOLS: dict[str, Tool] = {}
@@ -492,7 +513,8 @@ def _month_window(now=None):
 
 def tool(name, description, params):
     def deco(fn):
-        TOOLS[name] = Tool(name, description, params, fn)
+        title = TITLES.get(name) or name.replace("_", " ").title()
+        TOOLS[name] = Tool(name, title, description, params, fn)
         return fn
     return deco
 
@@ -1026,5 +1048,6 @@ def drift(spec=None):
 
 def list_tools(spec=None):
     """The MCP tools/list answer; `spec` lets a test render a modified spec."""
-    return [{"name": t.name, "description": t.description, "inputSchema": t.schema_for(spec)}
+    return [{"name": t.name, "title": t.title, "description": t.description,
+             "inputSchema": t.schema_for(spec), "annotations": t.annotations}
             for t in TOOLS.values()]

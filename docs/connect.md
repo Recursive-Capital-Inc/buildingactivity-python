@@ -3,13 +3,15 @@
 BuildingActivity runs an MCP server at **`https://mcp.buildingactivity.com/mcp`**. Connect it
 once and your assistant can search permits, look up properties and contractors, follow
 early project signals and watch what changed, citing the issuer's own record for every
-answer. It uses your API key, so what it fetches counts against your plan like any API call.
+answer. It uses your BuildingActivity account through OAuth, or your API key; either way
+what it fetches counts against your plan like any API call.
 
-Get a key at [buildingactivity.com/api](https://buildingactivity.com/api). There are two ways
-to give the server your key:
+There are two ways in: sign in with OAuth, or give the server a key. Get a key at
+[buildingactivity.com/api](https://buildingactivity.com/api).
 
 | Your client can... | Use |
 |---|---|
+| sign in (Claude.ai, ChatGPT, Gemini and other OAuth clients) | URL `https://mcp.buildingactivity.com/mcp`, then approve the BuildingActivity sign-in |
 | only take a URL (Claude.ai and ChatGPT custom connectors) | URL `https://mcp.buildingactivity.com/mcp/<your key>`, authentication **No authentication** |
 | send a request header (Cursor, Claude Code, VS Code, Claude connectors with a **Request headers** section) | URL `https://mcp.buildingactivity.com/mcp` and header `X-API-Key: <your key>` |
 
@@ -18,19 +20,33 @@ that cannot send headers. A URL with your key in it is a password: do not share 
 in a public place or screenshot it. If it leaks, rotate the key in your account and update
 the connector.
 
-## If the connector will not connect
+## Sign in (OAuth) or use a key
 
-The server does not use OAuth. There is no sign-in flow to complete: `/.well-known/oauth-*`
-answers 404 on purpose, and the plain `/mcp` URL answers 401 without a key. A connector that
-insists on OAuth discovery, or whose dialog has no **Request headers** section, must be
-given:
+The hosted server speaks OAuth 2.1. A client that supports OAuth connects with the plain
+URL and no key:
+
+1. Add `https://mcp.buildingactivity.com/mcp` as a custom connector and choose the
+   sign-in option.
+2. The server answers with
+   `WWW-Authenticate: Bearer resource_metadata="https://mcp.buildingactivity.com/.well-known/oauth-protected-resource/mcp"`;
+   the client reads that document, finds the authorization server at
+   `https://app.buildingactivity.com`, and opens the sign-in page.
+3. Sign in to BuildingActivity and approve the connection. The client now sends
+   `Authorization: Bearer <access token>`; the server forwards the token to the API as if
+   it were your key, so records and limits are charged to your plan.
+4. When the token expires, the server answers 401 with the same challenge and the client
+   refreshes it. If a tool call is refused because the token was revoked, the same 401
+   comes back instead of a tool error, which is the client's cue to sign in again.
+
+If your client has no sign-in option, or you prefer not to use it, give it a key instead:
 
 ```
 https://mcp.buildingactivity.com/mcp/<your key>
 ```
 
-with authentication set to **No authentication**. If the connector shows a generic failure
-after trying to sign in, that is the fix — not a service outage.
+with authentication set to **No authentication**, or `https://mcp.buildingactivity.com/mcp`
+with the header `x-api-key: <your key>`. The key forms behave exactly as before and never
+see a sign-in prompt.
 
 ## Claude (claude.ai and Claude Desktop)
 
@@ -38,13 +54,15 @@ after trying to sign in, that is the fix — not a service outage.
    Enterprise plans an Owner adds it under **Organization settings > Connectors**, then
    members connect it under **Settings > Connectors**.)
 2. Name: `BuildingActivity`.
-3. Server URL: `https://mcp.buildingactivity.com/mcp/<your key>`, with authentication
-   **No authentication**. If the dialog has a **Request headers** section and you would
-   rather keep the key out of the URL, enter `https://mcp.buildingactivity.com/mcp`
-   instead, choose **No sign-in**, and add the header `x-api-key` with your key.
-4. Leave the OAuth fields empty and click **Add**.
+3. Server URL: `https://mcp.buildingactivity.com/mcp`.
+4. Choose **Connect** (the OAuth option) and sign in to BuildingActivity in the window that
+   opens; approve the connection.
 5. In a chat, turn the connector on from the tools menu and ask, for example: "Solar
    permits issued in Marin County last month, with links."
+
+If your dialog has no sign-in option, use `https://mcp.buildingactivity.com/mcp/<your key>`
+with authentication **No authentication**, or add the header `x-api-key` with your key to
+the plain URL.
 
 Claude Desktop can also run the server locally instead (needs [uv](https://docs.astral.sh/uv/)).
 In **Settings > Developer > Edit Config**, add:

@@ -23,29 +23,66 @@ buildingactivity-mcp --transport http --port 8765     # streamable HTTP at http:
 ```
 
 Or skip the install: `uvx --from 'buildingactivity[mcp]' buildingactivity-mcp`. The hosted
-server runs the same code. In Claude.ai or ChatGPT, connect it as a custom connector with
-`https://mcp.buildingactivity.com/mcp/<your key>` and authentication **No authentication**;
-clients that can send a header use `https://mcp.buildingactivity.com/mcp` with
-`X-API-Key: <key>` (or `Authorization: Bearer`) instead. Full client setup, including what
-to do when a connector insists on OAuth discovery, is in [connect.md](connect.md).
+server runs the same code. In Claude.ai or ChatGPT, connect it as a custom connector at
+`https://mcp.buildingactivity.com/mcp` and sign in with your BuildingActivity account; the
+server publishes RFC 9728 metadata at `/.well-known/oauth-protected-resource/mcp`, so the
+connector finds the authorization server at app.buildingactivity.com by itself. Clients
+that cannot sign in use a key instead: `https://mcp.buildingactivity.com/mcp/<your key>`
+with authentication **No authentication**, or `https://mcp.buildingactivity.com/mcp` with
+`X-API-Key: <key>` (or `Authorization: Bearer <key>`). Full client setup, for every client
+kind, is in [connect.md](connect.md).
 
 ### Keys
 
 - stdio: the key comes from `BUILDINGACTIVITY_API_KEY`. With no key set, every tool
   answers `auth_error` without calling the API.
-- streamable HTTP: clients that can only be given a URL (Claude.ai and ChatGPT custom
-  connectors) put the key in the path, `/mcp/<key>`; clients that can send a header use
-  `X-API-Key: <key>` or `Authorization: Bearer <key>`. The server forwards that key, so
-  metering and limits apply per caller. A request to `/mcp` without a key gets 401 before
+- streamable HTTP: the caller's credential is an OAuth access token or an API key, sent
+  as `Authorization: Bearer <token>`, as `X-API-Key: <key>`, or, for clients that can only
+  be given a URL, in the path as `/mcp/<key>`. The server forwards it to the API unchanged,
+  so an OAuth token is metered and limited exactly like a key. A request to `/mcp` with no
+  credential gets 401 with `WWW-Authenticate: Bearer resource_metadata="..."` before
   reaching MCP. For a single-user local setup, `--use-env-key` lets keyless requests use
   `BUILDINGACTIVITY_API_KEY` instead. The server binds 127.0.0.1 by default (with the SDK's
   DNS rebinding protection); `--allowed-host` names the public host when it runs behind a
   proxy.
-- Keys never appear in a log line or a tool answer, and the HTTP access log is off (a key
-  can be in the path). Each tool call and each `initialize` writes one JSON usage event
+- Keys and access tokens never appear in a log line or a tool answer, and the HTTP access
+  log is off (a key can be in the path). Each tool call and each `initialize` writes one JSON usage event
   (stderr, and a daily JSONL file on the hosted service): a sha256 reference to the key
   (never the key), tool name, outcome, latency, records charged, argument names and sizes
   (never values) and the MCP client's name and version. See docs/hosted.md, "Usage events".
+
+### Sign in with OAuth (hosted)
+
+`https://mcp.buildingactivity.com` is an OAuth protected resource. Its authorization
+server is the BuildingActivity app at `https://app.buildingactivity.com`, which issues
+access tokens for the `read` scope. Connect from a client that speaks OAuth:
+
+1. Add the custom connector URL `https://mcp.buildingactivity.com/mcp` and choose the
+   sign-in option (Claude.ai, ChatGPT and Gemini show it when the server answers 401 with
+   `WWW-Authenticate: Bearer resource_metadata=...`).
+2. The client fetches
+   `https://mcp.buildingactivity.com/.well-known/oauth-protected-resource/mcp`, opens
+   `https://app.buildingactivity.com/oauth/authorize`, and you sign in and approve the
+   connection.
+3. The client sends `Authorization: Bearer <access token>` on every request. The server
+   forwards the token to the API exactly as it forwards a key, so records, limits and the
+   usage events are the same as for a key.
+4. When a token expires or is revoked, the API answers 401 and the server turns that into
+   HTTP 401 with the same `WWW-Authenticate` challenge inside the JSON-RPC exchange, so the
+   client refreshes instead of reporting a tool error.
+
+Browser clients get CORS on the metadata, on `/mcp` and on their preflight
+(`https://claude.ai`, `https://chatgpt.com`, `https://gemini.google.com`). A key in the URL
+path or in `X-API-Key` keeps working with no sign-in step.
+
+The host, authorization server and allowed origins come from the environment, with those
+production values as defaults:
+
+```
+BUILDINGACTIVITY_MCP_RESOURCE_URL=https://mcp.buildingactivity.com/mcp
+BUILDINGACTIVITY_MCP_AUTHORIZATION_SERVER=https://app.buildingactivity.com
+BUILDINGACTIVITY_MCP_ALLOWED_ORIGINS=https://claude.ai,https://chatgpt.com,https://gemini.google.com
+```
 
 Every request the server makes to the API also names the MCP client: `X-BA-Client: mcp`
 always, and `X-BA-Client-Name` / `X-BA-Client-Version` from the `clientInfo` an
@@ -141,9 +178,11 @@ itself is 19 tools and about 7,600 tokens, most of it the route parameters.
   description, `Params`, handler), `call_tool(name, args, api) -> (answer, is_error)`,
   `drift()` and `Api` (base URL, key, any requests-style session).
 - `src/buildingactivity/mcp/server.py`: the SDK adapter (`build_server`, `http_app`,
-  `main`): stdio, and stateless streamable HTTP with JSON responses, the key check, the
-  `/mcp/<key>` path form, `/healthz`, and the 404 route table (`/.well-known/oauth-*`
-  included, so connectors stop OAuth discovery).
+  `main`): stdio, and stateless streamable HTTP with JSON responses, the credential check,
+  the `/mcp/<key>` path form, `/healthz`, and the 404 route table.
+- `src/buildingactivity/mcp/oauth.py`: the OAuth resource side: RFC 9728 metadata at both
+  `/.well-known/oauth-protected-resource` paths, the 401 `WWW-Authenticate` challenge, the
+  401 for an API-refused credential inside a tool call, and CORS for the browser clients.
 - `src/buildingactivity/mcp/schemas.py`: builds each tool's input schema from the bundled
   `cli/spec.json`. A tool declares the routes it calls as `Params(routes=...)`; every query
   parameter of those routes becomes a property (type, enum, bounds and description from the
