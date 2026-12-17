@@ -31,6 +31,9 @@ from urllib.parse import urlsplit
 ENV_RESOURCE = "BUILDINGACTIVITY_MCP_RESOURCE_URL"
 ENV_AUTHORIZATION_SERVER = "BUILDINGACTIVITY_MCP_AUTHORIZATION_SERVER"
 ENV_ALLOWED_ORIGINS = "BUILDINGACTIVITY_MCP_ALLOWED_ORIGINS"
+ENV_APPS_CHALLENGE = "BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE"
+ENV_APPS_CHALLENGE_FILE = "BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE_FILE"
+APPS_CHALLENGE_PATH = "/.well-known/openai-apps-challenge"
 
 DEFAULT_RESOURCE = "https://mcp.buildingactivity.com/mcp"
 DEFAULT_AUTHORIZATION_SERVER = "https://app.buildingactivity.com"
@@ -65,6 +68,27 @@ def request_key(headers):
     auth = headers.get("authorization") or ""
     scheme, _, token = auth.partition(" ")
     return token.strip() or None if scheme.lower() == "bearer" else None
+
+
+def apps_challenge_token(env=None):
+    """OpenAI's domain-verification token for this host, or "" when none is configured.
+
+    From BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE, else the file named by
+    BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE_FILE (a mounted secret). Whitespace is
+    trimmed; an unreadable file counts as unset, so the route answers 404.
+    """
+    env = os.environ if env is None else env
+    token = (env.get(ENV_APPS_CHALLENGE) or "").strip()
+    if token:
+        return token
+    path = (env.get(ENV_APPS_CHALLENGE_FILE) or "").strip()
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            return fh.read().strip()
+    except (OSError, ValueError):
+        return ""
 
 
 class Config:

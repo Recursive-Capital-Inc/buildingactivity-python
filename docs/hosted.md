@@ -24,6 +24,7 @@ per caller. It is stateless (no MCP sessions kept), so it scales by adding repli
 | `FORWARDED_ALLOW_IPS` | the proxy's address, or `*` when only the proxy can reach the container | trust X-Forwarded-* from the proxy only |
 | `BUILDINGACTIVITY_MCP_USAGE_DIR` | `/usage` (bind mount of `/srv/mcp/usage`) | durable usage events, one `usage-YYYY-MM-DD.jsonl` per UTC day; unset = stderr only |
 | `BUILDINGACTIVITY_MCP_USAGE_KEEP_DAYS` | `400` (the default) | usage files older than this many days are deleted at start and once a day |
+| `BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE` | the token from OpenAI's apps dashboard (or `..._FILE`, a mounted file holding it) | served as plain text at `/.well-known/openai-apps-challenge` for the ChatGPT directory's domain check; unset = 404 |
 | `BUILDINGACTIVITY_API_KEY` | **never set** | a set key would not be used for callers (no `--use-env-key`), but keep it out anyway |
 
 ## Requirements on the rest of production
@@ -38,7 +39,8 @@ per caller. It is stateless (no MCP sessions kept), so it scales by adding repli
   compose healthcheck and uptime monitoring, and to confirm a deploy moved. `POST /mcp`
   without a credential is 401 with `WWW-Authenticate: Bearer resource_metadata=...`; the
   two `/.well-known/oauth-protected-resource` paths serve the RFC 9728 document without a
-  key; every other path outside `/mcp` and `/healthz` is a 404 (the authorization server's
+  key; `/.well-known/openai-apps-challenge` serves OpenAI's token as plain text when it is
+  set; every other path outside `/mcp` and `/healthz` is a 404 (the authorization server's
   routes live on app.buildingactivity.com).
 - DNS: an A/AAAA (or CNAME) record for `mcp.buildingactivity.com` to the production host.
 
@@ -86,6 +88,11 @@ next MCP deploy: `mkdir -p /srv/mcp/usage && chown 10001:10001 /srv/mcp/usage &&
 /srv/mcp/usage`, then add to the `mcp` service `BUILDINGACTIVITY_MCP_USAGE_DIR: /usage` and
 `volumes: ["/srv/mcp/usage:/usage"]`, rebuild and recreate it. Without the mount the events
 reach only the container log, which is lost on every recreate.
+
+**Deploy note (ChatGPT directory).** When OpenAI's apps dashboard shows the domain token,
+add `BUILDINGACTIVITY_MCP_OPENAI_APPS_CHALLENGE: <token>` to the `mcp` service in
+`/srv/mcp/compose.yaml` (or mount a file and set `..._FILE`), recreate the container and
+check `curl https://mcp.buildingactivity.com/.well-known/openai-apps-challenge`.
 
 ## Smoke test
 
