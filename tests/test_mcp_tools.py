@@ -252,7 +252,7 @@ def test_the_audit_filters_are_exposed():
 
 
 def test_the_excluded_parameters_are_few_and_documented():
-    gated = {"owner", "applicant"}  # personal names: not on self-serve plans
+    gated = {"owner", "applicant"}  # the API has these filters, the tool does not
     for name in ("search_permits", "recent_changes"):
         assert set(T.TOOLS[name].params.exclude) - gated == {"within"}
         assert gated.isdisjoint(T.TOOLS[name].schema["properties"])

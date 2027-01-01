@@ -1,5 +1,5 @@
 """metrics rows keep their group_by dimension key even when the value is null, and
-get_permit's text says personal names are plan-gated.
+get_permit's text says names are included where the public record has them.
 
 Fixture-only: a requests-style fake session records each GET and answers a canned body.
 """
@@ -65,6 +65,15 @@ def test_metrics_month_rows_carry_no_other_dimension_keys():
         assert not set(row) & {"tag", "class", "status", "jurisdiction"}
 
 
-def test_get_permit_description_mentions_plan_gate():
+def test_get_permit_says_names_are_included_and_no_plan_gates_them():
     desc = T.TOOLS["get_permit"].description
-    assert "plan" in desc
+    assert "Owner and applicant names are included" in desc
+    assert "plan" not in desc
+
+
+def test_get_permit_passes_names_on_and_drops_a_missing_one():
+    fake = Fake({"id": "pmt_x", "owner_name": "EXAMPLE OWNER", "applicant_name": None})
+    out, err = _call("get_permit", {"id": "pmt_x"}, fake)
+    assert not err
+    text = str(out)
+    assert "EXAMPLE OWNER" in text and "applicant" not in text

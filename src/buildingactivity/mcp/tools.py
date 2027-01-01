@@ -577,8 +577,8 @@ def get_property(api, a):
       "Sort: issued_desc (API: value_desc).",
       Params(routes=("/v1/permits/search",), exclude={
           "within": WITHIN,
-          "owner": "personal names are not offered on self-serve plans (permit-intel U4)",
-          "applicant": "personal names are not offered on self-serve plans (permit-intel U4)"},
+          "owner": "not offered as a filter in this tool; the API and the CLI have it",
+          "applicant": "not offered as a filter in this tool; the API and the CLI have it"},
              overrides={"category": {"items": {"type": "string",
                                                "enum": list(PERMIT_CLASSES)}},
                         "q": {"description": Q_PERMITS}}))
@@ -608,8 +608,8 @@ def search_permits(api, a):
 
 
 @tool("get_permit",
-      "One permit by ID (pmt_...), with its source_url. Owner and applicant names appear "
-      "only on plans that include personal names (the API returns them null otherwise).",
+      "One permit by ID (pmt_...), with its source_url. Owner and applicant names are "
+      "included where the public record has them.",
       Params(extra={"id": _s("pmt_...")}, required=("id",)))
 def get_permit(api, a):
     r = _fetch(api, "/v1/permits/" + _seg(a["id"], "id"))
@@ -621,8 +621,7 @@ def get_permit(api, a):
     if p.get("description") or p.get("project_name"):
         row["description"] = _clip(p.get("description") or p.get("project_name"),
                                    DETAIL_TEXT_MAX)
-    # owner and applicant names are plan-gated (D1): the API returns them null without
-    # a plan that includes personal names, and _prune drops nulls
+    # a name the record lacks, or one removed on request, is null and _prune drops it
     row.update(_prune({"zip5": p.get("zip5"), "apn": p.get("apn"), "owner": p.get("owner_name"),
                        "applicant": p.get("applicant_name"),
                        "license": p.get("contractor_license"),
