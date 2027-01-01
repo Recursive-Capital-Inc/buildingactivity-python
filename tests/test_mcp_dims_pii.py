@@ -1,5 +1,5 @@
 """metrics rows keep their group_by dimension key even when the value is null, and
-get_permit's text says names are included where the public record has them.
+get_permit's text says names are included when the API returns them.
 
 Fixture-only: a requests-style fake session records each GET and answers a canned body.
 """

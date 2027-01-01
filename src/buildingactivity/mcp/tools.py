@@ -609,7 +609,7 @@ def search_permits(api, a):
 
 @tool("get_permit",
       "One permit by ID (pmt_...), with its source_url. Owner and applicant names are "
-      "included where the public record has them.",
+      "included when the API returns them.",
       Params(extra={"id": _s("pmt_...")}, required=("id",)))
 def get_permit(api, a):
     r = _fetch(api, "/v1/permits/" + _seg(a["id"], "id"))
